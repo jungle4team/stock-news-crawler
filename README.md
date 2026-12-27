@@ -213,6 +213,28 @@ FROM macro.economic_indicators
 GROUP BY indicator_code ORDER BY indicator_code;
 ```
 
+### 거시경제 지표 8종 매일 자동 수집
+
+기존 8종의 초기 적재가 끝난 DB에서 사용한다. macOS의 로그인 사용자 전용 LaunchAgent가 매일 **09:00, 13:00**에 Python의 `macro.incremental`을 한 번씩 실행한다. 시각은 Mac 시스템 시간대 기준이며 현재 설정은 한국 시간이다. Mac이 잠들어 있으면 실행이 늦어질 수 있다. 로그아웃 중에는 실행되지 않는다. 다음 실행 때 각 지표의 마지막 저장일 이후부터 다시 확인한다. 실행할 때 PostgreSQL에 연결할 수 있어야 한다.
+
+```sh
+# 최초 등록 또는 소스·발표 기록 변경 후 실행본 갱신
+.venv/bin/python -m macro.schedule
+
+# 예약 상태와 최근 결과 확인
+launchctl print "gui/$(id -u)/kr.jay.stock-news.macro"
+tail -n 24 "$HOME/Library/Logs/kr.jay.stock-news.macro.log"
+
+# 일정을 바꾸지 않고 등록된 수집기를 한 번 실행
+launchctl kickstart "gui/$(id -u)/kr.jay.stock-news.macro"
+```
+
+- 실행본과 가상환경은 `~/Library/Application Support/kr.jay.stock-news.macro/`에 둔다. 설치 시 프로젝트의 `.env`와 수집 데이터는 복사하지 않는다. 예약 실행의 기본 DB는 로컬 `stock`이다. 개발 중인 소스는 `.venv/bin/python -m macro.incremental`로 한 번 실행할 수 있다.
+- 지표별 마지막 날짜 이후에 공개된 값만 `macro.economic_indicators`에 추가한다. 기존 행과 수정 이력은 건드리지 않는다. 한 출처에서 오류가 나면 로그에 남기고 다른 지표는 계속 수집한다. 동시에 두 번 시작하면 PostgreSQL 잠금을 먼저 얻은 작업만 진행한다.
+- 한·미 금리 변경은 적용일과 금리가 확인되면 반영한다. 변경이 없는 날의 일별 금리는 다음 날 채워 오전 수집이 당일 오후 결정을 가리지 않게 한다.
+- 원·달러 환율은 기존 연준 H.10 일별 시계열을 유지한다. 환율과 WTI는 원문 끝의 최근 구간을 확인하고, 미국 국채 금리는 필요한 월만 요청한다. 휴장일과 미발표일은 값을 만들어 넣지 않는다.
+- 미국 CPI·실업률과 한국 반도체 수출은 아직 저장하지 않은 대상 월이 있을 때만 확인한다. 새 발표가 없으면 이후 실행 때 다시 확인한다. 날짜별 요청을 지원하지 않는 원문은 최근 구간에 기존 값이 포함될 수 있다.
+
 ### 거시경제 지표의 발표 시각
 
 `released_at`은 해당 기간의 통계나 적용 금리를 발표한 공식 자료의 공개 시각이다. PostgreSQL의 `timestamptz`로 저장하고 이 프로젝트에서는 한국 시간으로 조회한다. 최초 속보 시각, 서버에 도착한 시각, 나중에 수정된 수치가 공개된 시각은 따로 추적하지 않는다.
@@ -227,7 +249,7 @@ GROUP BY indicator_code ORDER BY indicator_code;
 - 한국은 [한국은행 통화정책방향 RSS](https://www.bok.or.kr/portal/bbs/P0000559/news.rss?menuNo=200690&searchCnd=1&searchWrd=통화정책방향)의 `pubDate`와 [2020년 3월 긴급 인하 자료](https://www.bok.or.kr/portal/bbs/P0000559/news.rss?menuNo=200690&searchCnd=1&searchWrd=기준금리)를 사용한다. 미국은 [연준 발표 목록](https://www.federalreserve.gov/json/ne-press.json)과 FOMC 성명의 공개 시각을 대조했다.
 - 미국 [소비자물가](https://www.bls.gov/bls/news-release/cpi.htm)와 [고용 보고서](https://www.bls.gov/bls/news-release/empsit.htm)는 각 발표문에 명시된 엠바고 해제 시각, 한국 반도체 수출은 해당 월 수출입 동향 PDF 첫 면의 보도 시각을 쓴다. 2025년 9월 미국 실업률은 발표가 지연돼 [11월 20일 발표문](https://www.bls.gov/news.release/archives/empsit_11202025.htm)에 수록됐다.
 - [환율](https://www.federalreserve.gov/feeds/h10.html)·[10년물 국채 수익률](https://home.treasury.gov/policy-issues/financing-the-government/interest-rate-statistics/treasury-yield-curve-methodology/)·[WTI 현물](https://www.eia.gov/dnav/pet/hist/rwtcd.htm)은 관측값별 공개 시각을 확인하지 못해 `NULL`이다. 관측 시각이나 통상 공개 일정으로 대체하지 않는다. `status = 'unavailable'`인 행도 `NULL`이다.
-- 이번 기록은 2016년 12월부터 2026년 11월까지의 월별 자료와 2026년 12월 27일까지 적용된 금리 변경을 포함한다. `python -m macro`도 같은 기록을 적용한다. 이후 새 발표는 공식 원문을 확인해 CSV에 추가하고 다시 실행한다. 시각만 채울 때는 수집 시각과 수정 이력이 바뀌지 않는다.
+- CSV는 2016년 12월부터 2026년 11월까지의 월별 자료와 2026년 12월 27일까지 적용된 금리 변경을 포함한다. 신규 수집기는 금리 변경 공지, BLS 발표문, 산업통상부 PDF에서 공식 공개 시각을 확인할 수 있을 때만 기록한다. 시각이 불명확한 경우 `NULL`로 남긴다. 이후 원문을 확인해 CSV에 추가하고 `python -m macro.releases`를 실행하면 수집 시각과 수정 이력을 유지하며 빈 발표 시각만 보완한다.
 - 백테스트에서 당시 알려진 값이 필요하면 초판 발표치와 정정 이력을 별도로 확인해야 한다. 예컨대 2023년 4월 반도체 수출의 공개 시각은 5월 1일 오전 10시지만 현재 값은 12월 1일 등록된 통계표에서 가져왔다.
 
 ```sql

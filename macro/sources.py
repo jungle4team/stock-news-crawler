@@ -90,6 +90,10 @@ def exchange_rates(raw):
     doc = document(raw)
     if "South Korean Won" not in doc.text_content():
         raise ValueError("unexpected H.10 currency")
+    yield from exchange_rows(doc)
+
+
+def exchange_rows(doc):
     for tr in doc.xpath("//tr[th and td]"):
         stamp, rate = cells(tr)
         if rate not in ("ND", ""):
@@ -113,6 +117,10 @@ def oil(raw):
     doc = document(raw)
     if "WTI Spot Price" not in doc.text_content():
         raise ValueError("unexpected EIA series")
+    yield from oil_rows(doc)
+
+
+def oil_rows(doc):
     for tr in doc.xpath('//tr[td[@class="B6"]]'):
         stamp, *week = cells(tr)
         monday = datetime.strptime(stamp.split(" to ")[0].replace("- ", "-"), "%Y %b-%d").date()
@@ -141,9 +149,12 @@ def bls(raw):
 
 
 def chip_row(text, month):
-    """Read the 13 monthly columns, excluding the preceding full-year total."""
+    """Year-end reports have 12 monthly columns between two annual totals."""
     flat = " ".join(text.split())
     header = " ".join(f"{month_shift(month, n).month}월" for n in range(-12, 1))
+    annual = month.month == 12 and header not in flat
+    if annual:
+        header = " ".join(f"{i}월" for i in range(1, 13)) + " 연간"
     if "품목별 수출 추이" not in flat or "백만 달러" not in flat or header not in flat:
         return None
     part = flat.split(header, 1)[1]
@@ -153,7 +164,8 @@ def chip_row(text, month):
     amounts = found[1].split()
     if len(amounts) != 14 or not all(re.fullmatch(r"\d{1,3}(?:,\d{3})+", n) for n in amounts):
         raise ValueError(f"unexpected semiconductor row for {month}: {amounts}")
-    return [Decimal(n.replace(",", "")) for n in amounts[1:]]
+    monthly = amounts[1:-1] if annual else amounts[1:]
+    return [Decimal(n.replace(",", "")) for n in monthly]
 
 
 def chip_report(raw, month, published, url):
@@ -164,20 +176,20 @@ def chip_report(raw, month, published, url):
             text = page.get_textpage().get_text_range()
             amounts = chip_row(text, month)
             if amounts:
-                return [Point("KR_CHIP_EXPORTS", month_shift(month, i - 12), value,
+                return [Point("KR_CHIP_EXPORTS", month_shift(month, i + 1 - len(amounts)), value,
                               "USD million", "MOTIR", f"{url}#page={page_no}", "M",
                               report=published) for i, value in enumerate(amounts)]
     raise ValueError(f"No monthly semiconductor export table in {url}")
 
 
-def exports(fetch, first, last):
-    # One November release covers the preceding December through November.
-    # Prefer a later report where the statistical annexes overlap.
+def export_reports(fetch, first, last, *, recent=False):
+    """Find dated monthly bulletins, excluding the similarly named ICT reports."""
     reports = {}
     for keyword in ("수출입 동향", "수출입동향"):
         for page in range(1, 6):
+            size = 10 if recent else 100
             url = (f"{MOT}?searchCondition=1&searchKeyword={keyword}"
-                   f"&rowPageC=100&pageIndex={page}")
+                   f"&rowPageC={size}&pageIndex={page}")
             rows = document(fetch(url)).xpath("//tr[td]")
             if not rows:
                 break
@@ -187,19 +199,40 @@ def exports(fetch, first, last):
                     continue
                 link = links[0]
                 title = "".join(link.text_content().split())
-                if not re.fullmatch(r"(?:\d{2,4}년)?\d{1,2}월(?:및(?:상반기|연간))?수출입동향", title):
+                match = re.fullmatch(r"(?:\d{2,4}년)?(?:(?:상반기|연간)및)?(\d{1,2})월"
+                                     r"(?:및(?:상반기|연간))?수출입동향", title)
+                if not match:
                     continue
                 pub = re.search(r"\d{4}-\d{2}-\d{2}", tr.text_content())
                 if not pub:
                     continue
                 published = date.fromisoformat(pub[0])
                 month = month_shift(published, -1)
-                if f"{month.month}월" in title:
-                    reports[month] = (published, urljoin(MOT, link.get("href").split("?")[0]))
-            if len(rows) < 100 or (reports and min(reports) <= month_shift(first, 11)):
+                if month.month == int(match[1]):
+                    reports.setdefault(month, (published, urljoin(MOT, link.get("href").split("?")[0])))
+            cutoff = first if recent else month_shift(first, 11)
+            if len(rows) < size or (reports and min(reports) <= cutoff):
                 break
-        if last in reports and all(date(y, 11, 1) in reports for y in range(first.year+1, last.year+1)):
+        if last in reports and (recent or all(date(y, 11, 1) in reports
+                                               for y in range(first.year+1, last.year+1))):
             break
+    return reports
+
+
+def export_pdf(fetch, url):
+    doc = document(fetch(url))
+    links = [a.get("href") for a in doc.xpath('//a[starts-with(@href,"/attach/down/")]')
+             if ".pdf" in a.text_content().lower() and "수출입" in a.text_content()]
+    if not links:
+        raise ValueError(f"Missing export PDF at {url}")
+    pdf_url = urljoin(url, links[0])
+    return fetch(pdf_url), pdf_url
+
+
+def exports(fetch, first, last):
+    # One November release covers the preceding December through November.
+    # Prefer a later report where the statistical annexes overlap.
+    reports = export_reports(fetch, first, last)
     result = {}
     while last >= first:
         options = [d for d in reports if last <= d <= month_shift(last, 12)]
@@ -207,13 +240,8 @@ def exports(fetch, first, last):
             raise ValueError(f"No official export report covering {last}")
         month = next((d for d in options if d.month == 11), min(options))
         published, url = reports[month]
-        doc = document(fetch(url))
-        links = [a.get("href") for a in doc.xpath('//a[starts-with(@href,"/attach/down/")]')
-                 if ".pdf" in a.text_content().lower() and "수출입" in a.text_content()]
-        if not links:
-            raise ValueError(f"Missing export PDF at {url}")
-        pdf_url = urljoin(url, links[0])
-        points = chip_report(fetch(pdf_url), month, published, pdf_url)
+        raw, pdf_url = export_pdf(fetch, url)
+        points = chip_report(raw, month, published, pdf_url)
         for point in points:
             if first <= point.day <= last:
                 result.setdefault(point.day, point)

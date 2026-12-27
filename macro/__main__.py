@@ -2,30 +2,14 @@
 import argparse
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from time import sleep
 from zoneinfo import ZoneInfo
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 from news.database import database
 from . import sources as src
+from .http import fetcher
 from .releases import apply_releases
-
-
-def fetcher(session):
-    retry = Retry(total=3, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504],
-                  allowed_methods={"GET", "POST"})
-    session.mount("https://", HTTPAdapter(max_retries=retry))
-
-    def fetch(url, payload=None):
-        sleep(0.8)
-        response = session.request("POST" if payload else "GET", url, json=payload, timeout=(8, 50))
-        response.raise_for_status()
-        return response.content
-
-    return fetch
 
 
 def ten_years_before(stop):

@@ -1,0 +1,178 @@
+"""Append new observations from the eight macro sources, once per invocation."""
+from datetime import datetime, timedelta
+import logging
+from zoneinfo import ZoneInfo
+
+import requests
+
+from news.database import database
+from . import sources as src
+from .http import fetcher
+from .releases import read_events
+from .publication import chip_time, find_time
+
+KST = ZoneInfo("Asia/Seoul")
+DAY = timedelta(days=1)
+RATES = {
+    "KR_BASE_RATE": ("Bank of Korea", src.BOK, src.bok_changes),
+    "US_POLICY_RATE": ("Federal Reserve", src.FED, src.fed_changes),
+}
+MARKETS = {
+    "USD_KRW": (src.H10, src.exchange_rows),
+    "WTI_SPOT": (src.EIA, src.oil_rows),
+}
+BLS_IDS = {code: sid for sid, (code, _) in src.SERIES.items()}
+CODES = (*RATES, *MARKETS, "US_TREASURY_10Y", *BLS_IDS, "KR_CHIP_EXPORTS")
+LOG = logging.getLogger("macro")
+
+
+def market_points(fetch, code, after, today):
+    # These two ascending HTML tables have no date filter. Request just the
+    # suffix and require overlap with our last saved day before moving forward.
+    url, parse = MARKETS[code]
+    size = 16384 + (today - after).days * 220
+    doc = src.document(fetch(url, tail=size))
+    points = list(parse(doc))
+    if not any(p.day == after for p in points):
+        raise ValueError(f"{code}: missing overlap at {after}, check the source table")
+    return [p for p in points if after < p.day <= today]
+
+
+def monthly_statistics(fetch, code, first, last):
+    for year in range(first.year, last.year + 1, 10):
+        payload = {"seriesid": [BLS_IDS[code]], "startyear": str(year),
+                   "endyear": str(min(year + 9, last.year))}
+        for p in src.bls(fetch(src.BLS, payload)):
+            if first <= p.day <= last and p.value is not None:
+                yield p
+
+
+def monthly_exports(fetch, first, last, times):
+    reports = src.export_reports(fetch, first, last, recent=True)
+    for month in sorted(m for m in reports if first <= m <= last):
+        posted, link = reports[month]
+        raw, url = src.export_pdf(fetch, link)
+        # Import the bulletin's new month only. Its older columns can be revisions.
+        point = src.chip_report(raw, month, posted, url)[-1]
+        stamp = chip_time(raw, month)
+        if stamp:
+            times[point.code, month] = stamp
+        yield point
+
+
+def new_points(fetch, code, after, today, times):
+    """The watermark is exclusive. Never invoke the ten-year collect() path."""
+    if code in RATES:
+        name, url, parse = RATES[code]
+        # Never freeze the old rate for today at 09:00 before a decision.
+        # A confirmed change can be recorded immediately. Otherwise carry the
+        # last effective rate forward only for completed calendar days.
+        points = src.policy(code, name, url, parse(fetch(url)), after + DAY, today + DAY)
+        yield from (p for p in points if p.day < today or p.day == p.effective)
+    elif code in MARKETS:
+        yield from market_points(fetch, code, after, today)
+    elif code == "US_TREASURY_10Y":
+        month = src.month_shift(after + DAY, 0)
+        while month <= today:
+            url = src.TREASURY.replace("field_tdr_date_value=", "field_tdr_date_value_month=")
+            raw = fetch(url + month.strftime("%Y%m"))
+            for p in src.yields(raw, month.year):
+                if p.day.month != month.month:
+                    raise ValueError("Treasury returned the wrong month")
+                if after < p.day <= today:
+                    yield p
+            month = src.month_shift(month, 1)
+    else:
+        first, last = src.month_shift(after, 1), src.month_shift(today, -1)
+        if first > last:
+            return
+        if code in BLS_IDS:
+            yield from monthly_statistics(fetch, code, first, last)
+        elif code == "KR_CHIP_EXPORTS":
+            yield from monthly_exports(fetch, first, last, times)
+        else:
+            raise ValueError(f"Unknown indicator {code}")
+
+
+def prepare(fetch, code, after, now, times):
+    points = sorted(new_points(fetch, code, after, now.date(), times), key=lambda p: p.day)
+    records = []
+    seen = set()
+    for p in points:
+        if (p.code != code or not after < p.day <= now.date() or p.day in seen
+                or p.value is None or not p.value.is_finite()
+                or (p.upper is not None and not p.upper.is_finite())):
+            raise ValueError(f"Invalid incremental observation: {p}")
+        seen.add(p.day)
+        key = (code, p.effective or p.day)
+        if key not in times and (code in RATES or code in BLS_IDS):
+            try:
+                times[key] = find_time(fetch, p)
+            except Exception as exc:
+                LOG.warning("%s %s release metadata unavailable: %s", *key, exc)
+                times[key] = None
+        stamp = times.get(key)
+        if stamp and stamp > now:
+            break
+        records.append((p.code, p.day, p.frequency, p.unit, p.value, p.upper, p.effective,
+                        p.source, p.url, p.report, p.status, stamp))
+    return records
+
+
+def append(db, records):
+    if not records:
+        return 0
+    with db.transaction(), db.cursor() as cur:
+        cur.executemany("""INSERT INTO macro.economic_indicators
+            (indicator_code, reference_date, frequency, unit, actual_value, upper_value,
+             effective_from, source, source_url, report_date, status, released_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (indicator_code, reference_date) DO NOTHING""", records)
+        return cur.rowcount
+
+
+def update(db, fetch, now):
+    """Keep successful sources committed even if another publisher is down."""
+    if not db.execute("SELECT pg_try_advisory_lock(34278,4)").fetchone()[0]:
+        LOG.info("Another macro import is active, skipping this run")
+        return 0, 0
+    try:
+        latest = db.execute("""SELECT DISTINCT ON (indicator_code)
+                indicator_code, reference_date, effective_from, released_at
+            FROM macro.economic_indicators WHERE indicator_code = ANY(%s)
+            ORDER BY indicator_code, reference_date DESC""", (list(CODES),)).fetchall()
+        markers = {code: day for code, day, _, _ in latest}
+        times = {(code, day): stamp for code, day, stamp in read_events()}
+        for code, _, effective, stamp in latest:
+            if effective and stamp:
+                times[code, effective] = stamp
+        added = failed = 0
+        for code in CODES:
+            try:
+                if code not in markers:
+                    raise ValueError("Missing baseline. Run the initial macro import first.")
+                after = markers[code]
+                records = prepare(fetch, code, after, now, times)
+                inserted = append(db, records)
+                added += inserted
+                LOG.info("%s after=%s inserted=%d", code, after, inserted)
+            except Exception:
+                failed += 1
+                LOG.exception("%s failed, will retry from the last saved date", code)
+        return added, failed
+    finally:
+        db.execute("SELECT pg_advisory_unlock(34278,4)")
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    now = datetime.now(KST)
+    LOG.info("Starting incremental update %s", now.isoformat())
+    with database() as db, requests.Session() as session:
+        added, failed = update(db, fetcher(session), now)
+    LOG.info("Finished inserted=%d failed=%d", added, failed)
+    return int(bool(failed))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
