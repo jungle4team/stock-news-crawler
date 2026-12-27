@@ -1,0 +1,32 @@
+import argparse
+
+from news.database import database
+from news.bodies import FEEDS, backfill, retry_urls
+from news.direct import collect_direct
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--retry-urls", action="store_true", help="Recheck known publisher links")
+    modes.add_argument("--bodies-only", action="store_true", help="Repair existing listings")
+    modes.add_argument("--drain", action="store_true", help="Process queued URLs only")
+    modes.add_argument("--pending-only", action="store_true", help="Discover publisher articles (default)")
+    parser.add_argument("--publisher", choices=sorted(FEEDS), help="Repair one publisher")
+    args = parser.parse_args()
+    if args.publisher and not (args.bodies_only or args.retry_urls):
+        parser.error("--publisher requires --bodies-only or --retry-urls")
+    with database() as db:
+        if not db.execute("SELECT pg_try_advisory_lock(34278,2)").fetchone()[0]:
+            print("Publisher job already running")
+            return
+        if args.retry_urls:
+            retry_urls(db, args.publisher)
+        elif args.bodies_only:
+            backfill(db, retry=True, publisher=args.publisher)
+        else:
+            collect_direct(db, database, drain=args.drain)
+
+
+if __name__ == "__main__":
+    main()
