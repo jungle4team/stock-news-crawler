@@ -121,12 +121,13 @@ def feed_entries(data):
         except ValueError:
             continue
         if title and date.tzinfo:
-            yield html.unescape(title).strip(), date.astimezone(KST).replace(second=0, microsecond=0), url
+            yield html.unescape(title).strip(), date.astimezone(KST), url
 
 
 def read_feed(data):
+    # Only matching against legacy listings needs minute precision.
     for title, date, url in feed_entries(data):
-        yield normalize(title), date, url
+        yield normalize(title), date.replace(second=0, microsecond=0), url
 
 
 def news1_text(data):
@@ -190,6 +191,9 @@ def verified_text(data, summary, publisher=None):
     return result
 
 
+RESTRICTED_TEXT = ("로그인 후 이용하실 수", "유료회원 전용 기사", "구독 후 읽을 수")
+
+
 def check_text(text, summary, *, direct=False):
     if not text or "\x00" in text:
         return None
@@ -199,7 +203,7 @@ def check_text(text, summary, *, direct=False):
     # Bylines, photo captions and punctuation can differ across the two editions.
     if not direct and not any(preview[i:i+32] in body for i in range(0, len(preview)-31, 4)):
         return None
-    if any(marker in text for marker in ("로그인 후 이용하실 수", "유료회원 전용 기사", "구독 후 읽을 수")):
+    if any(marker in text for marker in RESTRICTED_TEXT):
         return None
     return text.strip()
 
@@ -211,11 +215,12 @@ class Publisher:
         self.session.headers["User-Agent"] = AGENT
         self.next_request = 0
         self.stopped = False
+        self.retry_after = 0
         self.rules = None
         self.partial = False
         self.minutes = defaultdict(set)
 
-    def get(self, url, redirects=2):
+    def get(self, url, redirects=2, *, validators=None):
         if self.stopped or not url.startswith(self.origin + "/"):
             raise PermissionError
         if self.rules is None:
@@ -226,13 +231,27 @@ class Publisher:
         time.sleep(max(0, self.next_request - time.monotonic()))
         delay = self.rules.crawl_delay(AGENT) if self.rules else None
         self.next_request = time.monotonic() + max(0.8, float(delay or 0))
-        response = self.session.get(url, timeout=(5, 12), allow_redirects=False)
+        response = self.session.get(url, timeout=(5, 12), allow_redirects=False,
+                                    headers=dict(validators) if validators else None)
         if response.is_redirect and redirects and self.rules:
             return self.get(urljoin(url, response.headers["Location"]), redirects - 1)
-        if response.status_code in (403, 429):
+        if response.status_code in (403, 429, 503):
             self.stopped = True
+            retry = response.headers.get("Retry-After", "")
+            try:
+                self.retry_after = int(retry) if retry.isdigit() else (
+                    parsedate_to_datetime(retry).timestamp() - time.time())
+            except (ValueError, TypeError, OverflowError):
+                self.retry_after = 0
+        if response.status_code == 304 and validators:
+            return None
         if response.status_code != 200:
             raise ValueError(f"HTTP {response.status_code}")
+        if validators is not None:
+            validators.clear()
+            for header, condition in (("ETag", "If-None-Match"), ("Last-Modified", "If-Modified-Since")):
+                if response.headers.get(header):
+                    validators[condition] = response.headers[header]
         return response.content
 
     def load_rules(self):

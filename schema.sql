@@ -98,3 +98,6 @@ ORDER BY content_url, id;
 
 -- Preserve publisher desk evidence between discovery and delayed extraction.
 ALTER TABLE news.publisher_queue ADD COLUMN IF NOT EXISTS listing_section text;
+-- Leave older rows unknown. A migration timestamp is not a discovery timestamp.
+ALTER TABLE news.publisher_queue ADD COLUMN IF NOT EXISTS first_seen_at timestamptz;
+ALTER TABLE news.publisher_queue ALTER COLUMN first_seen_at SET DEFAULT clock_timestamp();

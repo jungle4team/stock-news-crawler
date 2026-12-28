@@ -1,4 +1,5 @@
 """Discover and store full-text articles independently of the stock-mapping feed."""
+import asyncio
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -10,10 +11,11 @@ from lxml import etree
 from lxml.html import fromstring
 from psycopg.types.json import Jsonb
 
+from news import render
 from news.classification.categories import category_for, LEGACY_GROUP
 from news.sources.dated import DATED, dated_entries
 from news.sources.archive import SECTIONS, headlines
-from news.bodies import (ARTICLE_PATHS, FEEDS, KST, Publisher, article_element, check_text,
+from news.bodies import (ARTICLE_PATHS, FEEDS, KST, RESTRICTED_TEXT, Publisher, article_element, check_text,
                     extract, feed_entries, news1_text, normalize)
 
 from news.classification.sections import DEDICATED, EXTRA_FEEDS, EXTRA_LISTS, article_section, listing_label, published_time
@@ -42,7 +44,9 @@ def listings(site, name, now, hints=None):
         paths = paths[1:4]
     for path in [*paths, *EXTRA_FEEDS.get(name, {})]:
         try:
-            yield from tagged(path, feed_entries(site.get(site.origin + path)))
+            data = site.get(site.origin + path)
+            if data is not None:  # 304 does not cancel previously queued work.
+                yield from tagged(path, feed_entries(data))
         except ERRORS as exc:
             print(name, "feed", path, repr(exc)[:100], flush=True)
     if not paths or name in EXTRA_LISTS:
@@ -118,7 +122,8 @@ def enqueue(db, site, name, now):
     return len(entries)
 
 
-def read_article(data, publisher, title):
+def _extract_article(data, publisher, title):
+    """Only a matching public page with no extracted text returns an empty string."""
     # Confirm the fetched document is the headline we queued, not a login or error page.
     doc = fromstring(data.decode("utf8", "replace"))
     headers = doc.xpath('//meta[@property="og:title"]/@content|//title/text()|//h1//text()')
@@ -135,12 +140,23 @@ def read_article(data, publisher, title):
         body = news1_text(data)
     else:
         body = extract(data, favor_precision=True, include_comments=False, include_tables=True)
-    if not check_text(body, None, direct=True) and publisher in ARTICLE_PATHS:
-        body = article_element(data, publisher)
-    return check_text(body, None, direct=True)
+    text = check_text(body, None, direct=True)
+    if text:
+        return text
+    if publisher in ARTICLE_PATHS:
+        return check_text(article_element(data, publisher), None, direct=True)
+    if publisher == render.OUTLET and not normalize(body or ""):
+        if any(marker.encode() in data for marker in RESTRICTED_TEXT):
+            return None
+        return ""
+    return None
 
 
-def store_article(db, name, url, title, stamp, body, section):
+def read_article(data, publisher, title):
+    return _extract_article(data, publisher, title) or None
+
+
+def store_article(db, name, url, title, stamp, body, section, *, rendered=False):
     with db.transaction():
         # Preserve existing IDs and candidate FKs when repairing a legacy listing.
         prior = db.execute("""SELECT id,title,summary,content_url,content FROM news.news_articles
@@ -158,12 +174,15 @@ def store_article(db, name, url, title, stamp, body, section):
                 content_status='saved',content_checked_at=now(),content_fetched_at=now()
                 WHERE id=%s AND content IS NULL""", (body,url,article_id))
         else:
+            metadata = dict(title=title, url=url, section=section, published_at=stamp.isoformat())
+            if rendered:
+                metadata["renderer"] = "crawl4ai"
             article_id = db.execute("""INSERT INTO news.news_articles
                 (source,external_id,title,publisher,url,published_at,raw_data,
                  content,content_url,content_status,content_checked_at,content_fetched_at)
                 VALUES ('PUBLISHER',%s,%s,%s,%s,%s,%s,%s,%s,'saved',now(),now())
                 ON CONFLICT (source,external_id) DO UPDATE SET crawled_at=now() RETURNING id""",
-                (url,title,name,url,stamp,Jsonb(dict(title=title,url=url,section=section,published_at=stamp.isoformat())),
+                (url,title,name,url,stamp,Jsonb(metadata),
                  body,url)).fetchone()[0]
         if section != LEGACY_GROUP:
             db.execute("""UPDATE news.news_articles
@@ -214,22 +233,58 @@ def recover_categories(db, site, name, limit=4):
     return filled
 
 
-def process_outlet(connect, name, *, drain=False):
-    site = Publisher(FEEDS[name][0])
+def record_failure(db, url, status, counts):
+    counts[status] += 1
+    db.execute("""UPDATE news.publisher_queue SET status=%s,attempts=attempts+1,
+        next_try=CASE WHEN attempts < 2 THEN now()+interval '30 minutes' END
+        WHERE url=%s""", (status,url))
+
+
+def retry_empty(db, site, pending, counts):
+    """Run the browser pass after this outlet's ordinary articles are saved."""
+    pages = {url: record[0] for url, record in pending.items()}
+    rendered = asyncio.run(render.render_batch(site, pages))
+    for url, (_, title, stamp, hint) in pending.items():
+        data = rendered.get(url)
+        if data:
+            try:
+                section = article_section(render.OUTLET, url, data, hint)
+                body = read_article(data, render.OUTLET, title) if section else None
+            except ERRORS:
+                body = None
+            if body:
+                store_article(db, render.OUTLET, url, title, stamp, body, section, rendered=True)
+                counts["saved"] += 1
+                counts["rendered"] += 1
+                continue
+        record_failure(db, url, "blocked" if site.stopped else "unverified", counts)
+
+
+def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
+    site = live_site or Publisher(FEEDS[name][0])
     counts = Counter()
     try:
-        site.load_rules()
         with connect() as db:
+            if live_site is not None:
+                # Session lock is released on close. Backfill can run between checks.
+                db.execute("SELECT pg_advisory_lock_shared(34278,2)")
+            site.load_rules()
             try:
                 found = None if drain else enqueue(db, site, name, datetime.now(KST))
             except ERRORS as exc:
                 print(name, "listing unavailable", repr(exc)[:100], flush=True)
-                if site.stopped:
-                    return
                 found = None
+            if site.stopped:
+                return
+            limit = 100 if drain else 40
+            if live_site is not None and live_site.feed:
+                limit = 8  # Bound the time spent on stale URLs before the next feed check.
             jobs = db.execute("""SELECT url,title,published_at,listing_section FROM news.publisher_queue
                 WHERE publisher=%s AND article_id IS NULL AND next_try<=now()
-                ORDER BY published_at DESC, next_try LIMIT %s""", (name, 100 if drain else 40)).fetchall()
+                ORDER BY published_at DESC, next_try LIMIT %s""", (name, limit)).fetchall()
+            if len(jobs) == limit:
+                counts["batch_full"] = 1
+            pending = {}
             for url, title, stamp, hint in jobs:
                 try:
                     data = site.get(url)
@@ -241,40 +296,45 @@ def process_outlet(connect, name, *, drain=False):
                         db.execute("""UPDATE news.publisher_queue SET status='no_section_match',
                             attempts=attempts+1,next_try=NULL WHERE url=%s""", (url,))
                         continue
-                    body = read_article(data, name, title)
+                    body = _extract_article(data, name, title)
                     if body:
                         store_article(db, name, url, title, stamp, body, section)
                         counts["saved"] += 1
                         continue
+                    if (body == "" and browser and name == render.OUTLET
+                            and len(pending) < render.MAX_PAGES):
+                        pending[url] = (data, title, stamp, hint)
+                        continue
                     status = "unverified"
                 except ERRORS as exc:
                     status = "blocked" if site.stopped or isinstance(exc, PermissionError) else "request_error"
-                counts[status] += 1
-                db.execute("""UPDATE news.publisher_queue SET status=%s,attempts=attempts+1,
-                    next_try=CASE WHEN attempts < 2 THEN now()+interval '30 minutes' END
-                    WHERE url=%s""", (status,url))
+                record_failure(db, url, status, counts)
                 if site.stopped:
                     break
-            if not drain and not site.stopped:
+            if pending:
+                retry_empty(db, site, pending, counts)
+            if not drain and not site.stopped and (live_site is None or live_site.refresh):
                 recovered = recover_categories(db, site, name)
                 if recovered:
                     counts["categories_recovered"] = recovered
-            if jobs or not found or counts:
+            if jobs or (not found and live_site is None) or counts:
                 print(name, "eligible", found, dict(counts), flush=True)
+            return counts
     except ERRORS as exc:
         print(name, "publisher error", repr(exc)[:100], flush=True)
     finally:
-        site.session.close()
+        if live_site is None:
+            site.session.close()
 
 
-def collect_direct(db, connect, *, drain=False):
+def collect_direct(db, connect, *, drain=False, browser=True):
     names = list(FEEDS)
     if drain:
         names = [row[0] for row in db.execute("""SELECT DISTINCT publisher
             FROM news.publisher_queue WHERE article_id IS NULL AND next_try<=now()""")
                  if row[0] in FEEDS]
     with ThreadPoolExecutor(max_workers=16) as pool:
-        tasks = [pool.submit(process_outlet, connect, name, drain=drain)
+        tasks = [pool.submit(process_outlet, connect, name, drain=drain, browser=browser)
                  for name in names]
         for task in tasks:
             task.result()
