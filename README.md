@@ -1,6 +1,16 @@
 # stock-news-crawler
 
-언론사 공개 사이트맵, RSS, 기사 목록에서 경제·증권·산업·국제경제·금융·원자재·국제정세·국내 정치·사회·과학·IT·문화·연예 뉴스를 수집한다. 네이버 자동 수집과 후보 연결은 중단했다. 기존 기사와 종목 후보는 PostgreSQL에 보존하며, 본문이 비어 있는 기사만 해당 언론사에서 보충한다.
+국내 언론사 59곳의 뉴스, 거시경제 지표 8종, OpenDART 공시를 수집한다. 세 수집기는 같은 PostgreSQL 데이터베이스에서 각각 독립적으로 실행된다. 공시 원문 ZIP은 로컬 파일로 보관한다.
+
+| 작업 | 실행 방법 | 저장 위치 | macOS 예약 |
+| --- | --- | --- | --- |
+| [신규 기사](#실시간-수집-옵션) | `crawler.py` 또는 `crawler.py --watch 한국경제` | `news.news_articles` | 등록 시 5분 간격 |
+| [과거 기사](#최근-3개월-과거-기사-수집) | `history.py --init`으로 초기화 후 `history.py` | `news.news_articles` | 수동 시작 |
+| [거시경제 지표](#거시경제-지표-8종의-과거-10년-수집) | `-m macro`로 초기 적재 후 `-m macro.incremental` | `macro.economic_indicators` | 등록 시 매일 09:00, 13:00 |
+| [공시 목록](#opendart-과거-1년-공시-목록) | `-m disclosure --as-of 2026-12-28` | `disclosure.filings` | 수동 실행 |
+| [공시 원문](#opendart-공시-원문-zip) | `-m disclosure.documents --as-of 2026-12-28` | `disclosure.documents`, `data/dart/` | 등록 시 매일 01:10, 대상 처리 후 종료 |
+
+표의 실행 명령 앞에 `.venv/bin/python`을 붙인다. [설치와 실행](#설치와-실행) 후 필요한 작업만 선택한다. 예약 시각은 Mac의 시간대가 한국으로 설정된 경우를 기준으로 한다.
 
 ## 폴더 구조
 
@@ -19,6 +29,8 @@ stock-news-crawler/
 │   ├── __init__.py           # news 패키지 표시
 │   ├── database.py           # PostgreSQL 연결과 서울 시간대 설정
 │   ├── direct.py             # 새 기사 URL 발견, 대기열 처리, 원문 저장
+│   ├── watch.py              # 매체별 수집 주기와 조건부 피드 요청
+│   ├── render.py             # 본문이 비어 있는 조선일보 기사만 Crawl4AI로 재검증
 │   ├── bodies.py             # 기사 원문 대조, 본문 추출과 검증
 │   ├── history.py            # 기간별 과거 기사 수집과 진행 상황 저장
 │   ├── candidates.py         # 기존 네이버 후보와 기사 연결 (현재 미사용)
@@ -32,28 +44,40 @@ stock-news-crawler/
 │       ├── dated.py          # 날짜별 기사 목록을 페이지 단위로 조회
 │       ├── edaily.py         # 이데일리의 날짜별 섹션 목록 조회
 │       └── press_search.py   # 언론사 검색으로 누락된 기사 찾기
-├── tests/                    # 네트워크 없이 실행하는 단위 테스트
-│   ├── __init__.py           # unittest가 테스트 패키지를 찾도록 표시
-│   ├── test_bodies.py        # 본문 추출과 원문 대조 검증
-│   ├── test_categories.py    # 섹션과 카테고리 분류 규칙 검증
-│   ├── test_direct.py        # 기사 수집과 대기열 처리 검증
-│   ├── test_history.py       # 과거 기사 수집 범위와 메타데이터 검증
-│   ├── test_outlets.py       # 언론사별 피드와 목록 처리 검증
-│   └── test_schedule.py      # 자동 수집 작업 등록 대상 검증
-├── data/                     # 로컬 실행 로그, DB 백업, 작업용 스크립트
+├── macro/                    # 거시경제 지표 8종
+│   ├── __main__.py           # 과거 10년 초기 적재
+│   ├── sources.py, http.py   # 지표별 원천 데이터 조회
+│   ├── incremental.py        # 마지막 저장일 이후 증분 수집
+│   ├── releases.py, publication.py, release_events.csv  # 발표 시각 관리
+│   ├── schedule.py           # macOS 자동 수집 등록
+│   └── schema.sql            # 지표 테이블 정의
+├── disclosure/               # OpenDART 공시
+│   ├── __main__.py           # 날짜별 목록 조회와 건수 검증
+│   ├── schema.sql            # 공시 목록과 완료 날짜
+│   ├── documents.py          # 원본 ZIP 다운로드와 무결성 검증
+│   ├── documents.sql         # 원문 경로, 해시, 처리 상태
+│   └── daily.py              # 고정된 1년치 원문 자동 재개
+├── tests/                    # 뉴스, 지표, 공시 수집과 예약 실행 테스트
+├── data/                     # 원문 ZIP, 실행 로그, DB 백업 등 로컬 파일
 ├── .venv/                    # 프로젝트 전용 파이썬 가상환경
 ├── requirements.txt          # 설치할 파이썬 라이브러리 목록
+├── requirements-browser.txt  # 선택 설치하는 Crawl4AI 포함
 ├── .gitignore                # Git에서 제외할 로컬 파일과 폴더 목록
 └── README.md                 # 설치, 실행, 운영 방법
 ```
 
 ## 설치와 실행
 
-Python 3.11 이상과 PostgreSQL을 사용한다. 기본 접속 주소는 `postgresql://localhost:5432/stock`이다. 기존 DB에도 `schema.sql`을 한 번 적용해야 수집 대기열과 후보 테이블, 본문 조회 뷰가 추가된다. 다른 DB를 쓸 경우 `NEWS_DATABASE_URL`을 설정한다.
+Python 3.11 이상과 PostgreSQL을 사용한다. 기본 접속 주소는 `postgresql://localhost:5432/stock`이다. 다른 DB를 쓸 경우 실행 환경에 `NEWS_DATABASE_URL`을 설정한다. DB 자체는 먼저 생성해야 한다. 공시와 거시경제 지표는 초기 적재 시 필요한 스키마를 직접 생성한다.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+```
+
+뉴스 수집은 기존 DB에도 최신 `schema.sql`을 한 번 적용한다. 새 URL의 발견 시각을 기록할 `first_seen_at` 컬럼이 추가된다. 기존 행의 발견 시각은 비워 둔다.
+
+```sh
 psql -X -1 -v ON_ERROR_STOP=1 "${NEWS_DATABASE_URL:-postgresql://localhost:5432/stock}" -f schema.sql
 .venv/bin/python categories.py
 .venv/bin/python crawler.py
@@ -65,6 +89,19 @@ psql -X -1 -v ON_ERROR_STOP=1 "${NEWS_DATABASE_URL:-postgresql://localhost:5432/
 - `--bodies-only --publisher 뉴스1`로 한 언론사만 다시 처리할 수 있다.
 - 기본 실행과 `--pending-only`는 언론사 목록을 조회하고 본문 대기열을 처리한다.
 - `.venv/bin/python -m unittest -v`로 네트워크 없이 검증 규칙을 테스트한다.
+
+## 실시간 수집 옵션
+
+기본 실행은 한 번 조회하고 종료한다. `--watch`는 59개 매체를 계속 조회하며 지정한 단일 피드만 더 자주 확인한다. 기존 5분 예약과 상시 실행은 같은 잠금을 사용한다. 상시 실행을 끝내려면 Ctrl+C를 누른다.
+
+```sh
+.venv/bin/python crawler.py --watch 한국경제 매일경제 이데일리
+```
+
+- 선택한 피드는 새 기사를 저장하거나 한 번에 8건을 처리하면 30초 후 다시 조회한다. 그 외에는 60초, 120초, 240초, 최대 300초까지 대기한다. 나머지 매체는 작업 종료 후 300초를 기다린다. 실제 지연에는 언론사 게시 지연과 처리 시간도 포함된다.
+- 서버가 ETag 또는 Last-Modified를 제공하면 조건부 요청을 보낸다. HTTP 304여도 대기열은 처리한다. 5분이 지나면 robots.txt와 피드를 다시 확인한다. 상시 실행 중 403·429·503이 오면 해당 매체는 최소 30분과 Retry-After 중 더 긴 시간 동안 쉰다.
+- 브라우저 복구는 Chrome과 `.venv/bin/python -m pip install -r requirements-browser.txt`가 필요하다. 조선일보에서 제목이 일치하고 유료 표시가 없으며 추출문이 비어 있는 기사만 일반 처리 후 최대 5건씩 확인한다. 받은 HTML을 재사용하고 같은 사이트의 `/pf/` 스크립트만 기존 요청 규칙으로 읽는다. 재검증한 신규 기사에는 `raw_data.renderer = crawl4ai`를 남긴다. `--no-browser`로 끌 수 있다. 과거 수집에는 적용하지 않는다.
+- 네트워크 요청 없이 Chrome까지 시험하려면 `TEST_CRAWL4AI=1 .venv/bin/python -m unittest tests.test_realtime`을 실행한다.
 
 ## 저장과 검증
 
@@ -126,6 +163,24 @@ GROUP BY source, content_status ORDER BY articles DESC;
 SELECT publisher, count(content) AS saved, count(*) AS total
 FROM news.news_articles
 GROUP BY publisher ORDER BY saved DESC;
+```
+
+### 실시간 지연 측정
+
+`schema.sql` 적용 이후 처음 등록한 URL부터 `first_seen_at`이 기록된다. 첫 구간은 기사 발행부터 대기열 등록까지, 두 번째는 등록부터 본문 확보까지다. 각 배열은 중앙값과 95백분위수다. 최초 가동 시 함께 들어오는 과거 기사는 측정 기간을 좁혀 구분한다.
+
+```sql
+SELECT q.publisher, count(*) AS samples,
+       percentile_disc(ARRAY[0.5, 0.95]) WITHIN GROUP
+         (ORDER BY q.first_seen_at - a.published_at) AS publication_to_queue,
+       percentile_disc(ARRAY[0.5, 0.95]) WITHIN GROUP
+         (ORDER BY a.content_fetched_at - q.first_seen_at) AS queue_to_body
+FROM news.publisher_queue q
+JOIN news.news_articles a ON a.id = q.article_id
+WHERE a.collection_mode = 'REALTIME'
+  AND q.first_seen_at >= a.published_at
+  AND a.content_fetched_at >= q.first_seen_at
+GROUP BY q.publisher ORDER BY samples DESC;
 ```
 
 ## macOS에서 5분마다 신규 기사 수집
@@ -259,3 +314,64 @@ SELECT indicator_code, count(*) AS total, count(released_at) AS timed,
 FROM macro.economic_indicators
 GROUP BY indicator_code ORDER BY indicator_code;
 ```
+
+## OpenDART 과거 1년 공시 목록
+
+[OpenDART](https://opendart.fss.or.kr/)에서 발급한 인증키를 저장소 루트의 Git 제외 파일 `.env`에 `DART_API_KEY=발급받은키` 형식으로 저장하거나 같은 이름의 환경변수로 설정한다. DB는 뉴스와 같은 `NEWS_DATABASE_URL`을 사용한다.
+
+```sh
+.venv/bin/python -m disclosure --as-of 2026-12-28
+```
+
+위 명령은 접수일 기준 2025-12-28부터 2026-12-27까지 수집한다. 종료일은 제외하며 생략하면 한국 시간 오늘을 사용한다. [공시검색](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS001&apiId=2019001)에서 회사와 시장을 제한하지 않고 정정 전후를 모두 조회한다. 상장사만 조회하려면 저장 후 `market IN ('Y','K','N')`으로 필터링한다. 원문은 다운로드하지 않으며 접수일만으로 공개 시각을 추정하지 않는다.
+
+하루 단위로 API 전체 건수, 고유 접수번호 수, DB 건수가 일치해야 완료 처리한다. 결과 없음(013)은 0건으로 기록한다. 요청 한도(020) 등으로 중단되면 원인을 해결한 뒤 같은 명령을 다시 실행한다. 완료된 날짜도 재조회하려면 `--refresh`를 붙인다. 기존 행은 삭제하지 않으며 재조회 결과에서 기존 접수번호가 사라져 건수가 달라지면 해당 날짜 저장을 취소한다.
+
+```sql
+SELECT count(*) AS completed_days, sum(total_count) AS filings
+FROM disclosure.crawl_progress
+WHERE source = 'DART' AND receipt_date >= DATE '2025-12-28'
+  AND receipt_date < DATE '2026-12-28';
+```
+
+## OpenDART 공시 원문 ZIP
+
+목록 적재 후 동일한 종료 경계를 지정한다. 한 번에 처리할 접수번호 수는 기본 20,000개다. API 키의 다른 요청과 재시도도 호출량에 포함되며 실제 제한은 계정마다 다를 수 있다.
+
+```sh
+.venv/bin/python -m disclosure.documents --as-of 2026-12-28
+```
+
+- 상장사(Y/K/N)의 최신 접수분부터 처리한 뒤 기타법인을 받는다. 대상을 줄여 시험하려면 `--limit 10`을 붙인다.
+- [공시서류 원본](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS001&apiId=2019003)을 `data/dart/접수일/접수번호.zip`에 저장한다. ZIP 내부의 접수번호.xml과 CRC를 확인하고 DB에 상대 경로, 바이트 수, SHA-256을 기록한다. 본문 추출은 별도 작업이다.
+- 재실행하면 저장 완료와 API의 자료 없음(013/014)은 건너뛴다. 일시적 오류는 재시도 후 실패하면 retry로 남겨 다음 실행에서 신규 건 이후에 처리한다. 요청 한도(020), HTTP 429, 연속 5건 실패, 디스크 여유 10 GiB 미만이면 중단한다. 동시에 두 수집기가 실행되지 않도록 PostgreSQL 잠금을 사용한다.
+- 아래 조회에서 pending은 미처리 건수다.
+
+```sql
+SELECT coalesce(d.status, 'pending') AS state, d.error_code, count(*) AS filings,
+       pg_size_pretty(sum(d.size_bytes)) AS archive_size
+FROM disclosure.filings f LEFT JOIN disclosure.documents d USING (source, filing_id)
+WHERE f.source = 'DART' AND f.receipt_date BETWEEN '2025-12-28' AND '2026-12-27'
+GROUP BY 1, 2;
+```
+
+### macOS에서 공시 원문 매일 이어받기
+
+이 예약은 **2025-12-28부터 2026-12-27까지** 이미 수집한 공시 목록을 대상으로 한다. 2026-12-28에는 위 원문 명령으로 첫 작업을 시작하고, 2026-12-29부터 매일 01:10에 최대 20,000건을 처리한다. 새 날짜의 공시 목록을 추가하는 작업은 포함하지 않는다.
+
+```sh
+# 최초 한 번만 등록한다. 이미 설치된 plist는 덮어쓰지 않는다.
+.venv/bin/python -m disclosure.daily --install
+
+# 등록 상태와 최근 실행 기록 확인
+launchctl print "gui/$(id -u)/kr.jay.stock-news.dart-20261228"
+tail -n 20 data/dart.log
+```
+
+- 로그인할 때도 실행 조건을 확인한다. 한국 시간 01:10 이전이거나 당일 배치가 끝났거나 한도 오류 020을 이미 받았다면 건너뛴다. 예약 작업이 실행될 때 PostgreSQL과 저장소의 가상환경, 인증키를 사용할 수 있어야 한다.
+- 해당 기간의 목록이 275,865건 이상이고 미처리와 재시도 대상이 모두 없어지면 예약을 비활성화한다. API에서 자료가 없다고 응답한 `missing`은 처리 완료에 포함하므로 실제 ZIP 수는 목록 수보다 적을 수 있다.
+- 다른 기간에 수집하려면 목록과 원문 명령에 같은 `--as-of`를 지정한다. 예약의 기간과 종료 기준은 `disclosure/daily.py`에 고정돼 있다.
+
+### 백업과 이전
+
+`disclosure.documents.file_path`에는 저장소 기준 상대 경로가 들어간다. DB를 옮길 때는 **PostgreSQL 백업과 `data/dart/` 디렉터리**를 함께 복사한다. DB의 `saved` 행은 파일이 없어도 재수집 대상에서 제외된다. 복원 후 파일 크기와 SHA-256을 `size_bytes`, `sha256`과 대조한다. `.env`와 `data/`는 Git에 포함되지 않는다.
