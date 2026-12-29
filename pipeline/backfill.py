@@ -91,9 +91,11 @@ def main():
     parser.add_argument('--completed', type=Path, required=True)
     args = parser.parse_args()
     url = os.environ['NEWS_DATABASE_URL']
-    with args.completed.open(encoding='utf-8', newline='') as stream, (
-            psycopg.connect(url, autocommit=True)) as reader, psycopg.connect(
-                url, autocommit=True) as writer:
+    with (
+        args.completed.open(encoding='utf-8', newline='') as stream,
+        psycopg.connect(url, autocommit=True) as reader,
+        psycopg.connect(url, autocommit=True) as writer,
+    ):
         count, invalid = reconcile(reader, writer, completed_keys(stream))
     print('registered', count, 'invalid archives', invalid)
 

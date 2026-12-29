@@ -4,12 +4,13 @@ import hashlib
 import re
 import shutil
 import time
-from psycopg.types.json import Jsonb
-from pipeline.archive import INVALID, install, validate, verify
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import requests
+from psycopg.types.json import Jsonb
+
+from pipeline.archive import INVALID, install, validate, verify
 
 from disclosure.__main__ import HERE, api_key, year_before
 from news.database import database
@@ -153,11 +154,38 @@ def run(db, session, end, limit, key):
             raise StopDownload('five consecutive failed downloads')
 
 
+def recover(db, number, digest, mode):
+    """Replay a specific interrupted write, never guess which ZIP was intended."""
+    if not re.fullmatch('[0-9]{14}', number) or not re.fullmatch('[0-9a-f]{64}', digest):
+        raise ValueError('expected filing ID and sha256')
+    with db.transaction():
+        day, = db.execute("""SELECT receipt_date FROM disclosure.filings
+            WHERE source='DART' AND filing_id=%s FOR UPDATE""", (number,)).fetchone()
+        base = ROOT / 'data' / 'dart'
+        path = base / day.isoformat() / (number + '.zip')
+        for candidate in (path, path.with_suffix('.' + digest + '.zip')):
+            if not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
+                continue
+            data = candidate.read_bytes()
+            if hashlib.sha256(data).hexdigest() == digest:
+                return save(db, number, path, data, None, mode=mode)
+        raise ValueError('no matching local archive')
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--as-of', type=date.fromisoformat, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--as-of', type=date.fromisoformat)
+    action.add_argument('--recover', nargs=2, metavar=('FILING_ID', 'SHA256'))
+    parser.add_argument('--recovery-mode', choices=('REALTIME', 'BACKFILL'))
     parser.add_argument('--limit', type=int, default=20000)
     args = parser.parse_args()
+    if args.recover:
+        if not args.recovery_mode:
+            parser.error('--recover requires --recovery-mode')
+        with database() as db:
+            recover(db, *args.recover, args.recovery_mode)
+        return
     key = api_key()
     with database() as db, requests.Session() as session:
         try:

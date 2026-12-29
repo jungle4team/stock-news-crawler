@@ -118,7 +118,9 @@ CREATE TABLE IF NOT EXISTS pipeline.snapshots (
 );
 CREATE OR REPLACE VIEW pipeline.document_versions AS
 SELECT source, document_id, document_version, document_type, collection_mode, input
-FROM pipeline.snapshots OFFSET 0;
+FROM pipeline.snapshots
+-- Keep the view non-updatable while allowing indexed lookup by all three keys.
+UNION ALL SELECT * FROM pipeline.snapshots WHERE false;
 
 CREATE TABLE IF NOT EXISTS pipeline.outbox (
     event_id uuid PRIMARY KEY,
