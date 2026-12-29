@@ -103,3 +103,8 @@ ALTER TABLE news.publisher_queue ADD COLUMN IF NOT EXISTS first_seen_at timestam
 ALTER TABLE news.publisher_queue ALTER COLUMN first_seen_at SET DEFAULT clock_timestamp();
 
 ALTER TABLE news.publisher_queue ADD COLUMN IF NOT EXISTS error text;
+CREATE TABLE IF NOT EXISTS news.fn_lifetag (
+    day date NOT NULL, title text NOT NULL, path text NOT NULL,
+    checked_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (day,title)
+);\n

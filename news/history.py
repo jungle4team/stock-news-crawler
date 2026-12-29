@@ -1,6 +1,6 @@
 """Finite, restartable history import. The realtime queue is never consumed here."""
 import argparse
-from news import telemetry, failures
+from news import telemetry, failures, lifetag
 import gzip
 import html
 import json
@@ -229,13 +229,26 @@ def page_rows(site, name, kind, pattern, day, page, end):
             if not (name=="조선비즈" and re.match(r"https://biz[.]chosun[.]com/(en|jp|cn)/",url))],None
 
 
-def retry(db, table, where, params, error, stopped, *, rules=False):
+def retry(db, table, where, params, error, stopped, *, rules=False, fn_url=None):
     reason = ("rules:" if rules else "") + failures.code(error)
-    delay=1800 if stopped else 300
+    missing = fn_url and reason == "HTTP 404"
+    retries = 2
+    if missing:
+        retries = 1
+        match = re.fullmatch(r"https://www[.]fnnews[.]com/news/([0-9]{8})[0-9]{10}", fn_url)
+        if match:
+            try:
+                published = datetime.strptime(match[1], "%Y%m%d").date()
+            except ValueError:
+                pass
+            else:
+                if published < datetime.now(KST).date() - timedelta(days=1):
+                    retries = 0
+    delay = 7200 if missing else (1800 if stopped else 300)
     db.execute(f"""UPDATE news.{table} SET attempts=attempts+1,
-        status=CASE WHEN attempts>=2 THEN 'failed' ELSE 'pending' END,
+        status=CASE WHEN attempts>=%s THEN 'failed' ELSE 'pending' END,
         error=%s,next_try=now()+make_interval(secs=>%s) WHERE {where}""",
-        (reason,delay,*params))
+        (retries,reason,delay,*params))
 
 
 def scan(db,site,name,run,start,end,task):
@@ -310,6 +323,10 @@ def article(db,site,name,run,start,end,row):
     exists=db.execute("SELECT 1 FROM news.news_articles WHERE content_url=%s LIMIT 1",(url,)).fetchone()
     status="existing"
     try:
+        if not exists and name == lifetag.FN and lifetag.matches(db, title, stamp, hint):
+            db.execute("""UPDATE news.history_queue SET status='excluded',error=NULL
+                WHERE run_id=%s AND url=%s""", (run,url))
+            return
         if not exists:
             data=site.get(url)
             if name=="데일리안" and stamp==end:
@@ -345,7 +362,7 @@ def article(db,site,name,run,start,end,row):
         db.execute("UPDATE news.history_queue SET status='blocked',error=%s WHERE run_id=%s AND url=%s",
                    (failures.code(exc),run,url))
     except (*ERRORS, TypeError, AttributeError, IndexError) as exc:
-        retry(db,"history_queue","run_id=%s AND url=%s",(run,url),exc,site.stopped)
+        retry(db,"history_queue","run_id=%s AND url=%s",(run,url),exc,site.stopped,fn_url=url if name==lifetag.FN else None)
 
 
 # Realtime holds its own pre-existing session lock. Observe it without taking it.
@@ -383,6 +400,8 @@ def worker(name, run, start, end):
             jobs=db.execute("""SELECT url,title,stamp,hint FROM news.history_queue
                 WHERE run_id=%s AND publisher=%s AND status='pending' AND next_try<=now()
                 ORDER BY stamp ASC NULLS LAST,next_try,url LIMIT 32""",(run,name)).fetchall()
+            if name == lifetag.FN and not site.stopped and any(t and s for _,t,s,_ in jobs):
+                lifetag.refresh(db, "history")
             for row in jobs:
                 if site.stopped or live(db):
                     break

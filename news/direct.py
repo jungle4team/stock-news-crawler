@@ -12,7 +12,7 @@ from lxml.html import fromstring
 from psycopg.types.json import Jsonb
 
 from news import render
-from news import telemetry, failures
+from news import telemetry, failures, lifetag
 from news.classification.categories import category_for, LEGACY_GROUP
 from news.sources.dated import DATED, dated_entries
 from news.sources.archive import SECTIONS, headlines
@@ -241,8 +241,10 @@ def recover_categories(db, site, name, limit=4):
 def record_failure(db, url, status, counts, reason=None):
     counts[status] += 1
     db.execute("""UPDATE news.publisher_queue SET status=%s,error=%s,attempts=attempts+1,
-        next_try=CASE WHEN attempts < 2 THEN now()+interval '30 minutes' END
-        WHERE url=%s""", (status,reason,url))
+        next_try=CASE WHEN publisher='파이낸셜뉴스' AND %s='HTTP 404'
+            THEN CASE WHEN attempts=0 THEN now()+interval '2 hours' END
+            WHEN attempts < 2 THEN now()+interval '30 minutes' END
+        WHERE url=%s""", (status,reason,reason,url))
 
 
 def retry_empty(db, site, pending, counts):
@@ -291,7 +293,14 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
             if len(jobs) == limit:
                 counts["batch_full"] = 1
             pending = {}
+            if jobs and name == lifetag.FN:
+                lifetag.refresh(db, "live")
             for url, title, stamp, hint in jobs:
+                if name == lifetag.FN and lifetag.matches(db, title, stamp, hint):
+                    db.execute("""UPDATE news.publisher_queue SET status='no_section_match',
+                        error=NULL,next_try=NULL WHERE url=%s""", (url,))
+                    counts["no_section_match"] += 1
+                    continue
                 reason = None
                 try:
                     data = site.get(url)
