@@ -253,12 +253,12 @@ class Publisher:
 
     def get(self, url, redirects=2, *, validators=None):
         if self.stopped or not url.startswith(self.origin + "/"):
-            raise PermissionError
+            raise PermissionError("stopped" if self.stopped else "outside_origin")
         if self.rules is None:
             if url != self.origin + "/robots.txt":
-                raise PermissionError
+                raise PermissionError("rules_missing")
         elif not self.rules.can_fetch(url, AGENT):
-            raise PermissionError
+            raise PermissionError("robots_denied")
         time.sleep(max(0, self.next_request - time.monotonic()))
         delay = self.rules.crawl_delay(AGENT) if self.rules else None
         spacing = max(0.8, float(delay or 0))
@@ -296,7 +296,7 @@ class Publisher:
     def load_rules(self):
         rules = self.get(self.origin + "/robots.txt").decode("utf-8", "replace")
         if "user-agent:" not in rules.lower():
-            raise PermissionError
+            raise PermissionError("rules_missing")
         self.rules = Protego.parse(rules)
         if (self.rules.crawl_delay(AGENT) or 0) > 5:
             raise PermissionError("site requires a slower dedicated schedule")

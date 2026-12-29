@@ -1,6 +1,6 @@
 """Finite, restartable history import. The realtime queue is never consumed here."""
 import argparse
-from news import telemetry
+from news import telemetry, failures
 import gzip
 import html
 import json
@@ -229,12 +229,13 @@ def page_rows(site, name, kind, pattern, day, page, end):
             if not (name=="조선비즈" and re.match(r"https://biz[.]chosun[.]com/(en|jp|cn)/",url))],None
 
 
-def retry(db, table, where, params, error, stopped):
+def retry(db, table, where, params, error, stopped, *, rules=False):
+    reason = ("rules:" if rules else "") + failures.code(error)
     delay=1800 if stopped else 300
     db.execute(f"""UPDATE news.{table} SET attempts=attempts+1,
         status=CASE WHEN attempts>=2 THEN 'failed' ELSE 'pending' END,
         error=%s,next_try=now()+make_interval(secs=>%s) WHERE {where}""",
-        (str(error)[:160] or type(error).__name__,delay,*params))
+        (reason,delay,*params))
 
 
 def scan(db,site,name,run,start,end,task):
@@ -340,8 +341,9 @@ def article(db,site,name,run,start,end,row):
                     status="existing"
             db.execute("""UPDATE news.history_queue SET status=%s,stamp=%s,error=NULL
                 WHERE run_id=%s AND url=%s""",(status,stamp,run,url))
-    except PermissionError:
-        db.execute("UPDATE news.history_queue SET status='blocked' WHERE run_id=%s AND url=%s",(run,url))
+    except PermissionError as exc:
+        db.execute("UPDATE news.history_queue SET status='blocked',error=%s WHERE run_id=%s AND url=%s",
+                   (failures.code(exc),run,url))
     except (*ERRORS, TypeError, AttributeError, IndexError) as exc:
         retry(db,"history_queue","run_id=%s AND url=%s",(run,url),exc,site.stopped)
 
@@ -366,7 +368,7 @@ def worker(name, run, start, end):
                 print(name,"rules",repr(exc)[:100],flush=True)
                 for table in ("crawl_progress","history_queue"):
                     retry(db,table,"run_id=%s AND publisher=%s AND status='pending' AND next_try<=now()",
-                          (run,name),exc,True)
+                          (run,name),exc,True,rules=True)
                 return
             # Bound the discovery lead for large monthly or daily sitemaps.
             full=db.execute("""SELECT EXISTS(SELECT 1 FROM news.history_queue

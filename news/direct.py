@@ -12,7 +12,7 @@ from lxml.html import fromstring
 from psycopg.types.json import Jsonb
 
 from news import render
-from news import telemetry
+from news import telemetry, failures
 from news.classification.categories import category_for, LEGACY_GROUP
 from news.sources.dated import DATED, dated_entries
 from news.sources.archive import SECTIONS, headlines
@@ -107,7 +107,7 @@ def enqueue(db, site, name, now):
             cur.executemany("""INSERT INTO news.publisher_queue AS queue
                      (url,publisher,title,title_key,published_at,listing_section)
                      VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (url) DO UPDATE
-                     SET next_try=now(),status='pending',attempts=0,
+                     SET next_try=now(),status='pending',error=NULL,attempts=0,
                          listing_section=EXCLUDED.listing_section
                      WHERE queue.article_id IS NULL AND queue.publisher=EXCLUDED.publisher AND (
                         (queue.status='no_section_match' AND (%s OR EXCLUDED.listing_section IS NOT NULL))
@@ -193,7 +193,7 @@ def store_article(db, name, url, title, stamp, body, section, *, rendered=False)
                     category=COALESCE(category,%s)
                 WHERE id=%s AND (original_category IS NULL OR category IS NULL)""",
                 (section, category_for(section), article_id))
-        db.execute("""UPDATE news.publisher_queue SET article_id=%s,status='saved',
+        db.execute("""UPDATE news.publisher_queue SET article_id=%s,status='saved',error=NULL,
             attempts=attempts+1,next_try=NULL WHERE url=%s""", (article_id,url))
     if ids:
         telemetry.record((name, "live"), -1)
@@ -238,11 +238,11 @@ def recover_categories(db, site, name, limit=4):
     return filled
 
 
-def record_failure(db, url, status, counts):
+def record_failure(db, url, status, counts, reason=None):
     counts[status] += 1
-    db.execute("""UPDATE news.publisher_queue SET status=%s,attempts=attempts+1,
+    db.execute("""UPDATE news.publisher_queue SET status=%s,error=%s,attempts=attempts+1,
         next_try=CASE WHEN attempts < 2 THEN now()+interval '30 minutes' END
-        WHERE url=%s""", (status,url))
+        WHERE url=%s""", (status,reason,url))
 
 
 def retry_empty(db, site, pending, counts):
@@ -292,6 +292,7 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
                 counts["batch_full"] = 1
             pending = {}
             for url, title, stamp, hint in jobs:
+                reason = None
                 try:
                     data = site.get(url)
                     section = article_section(name, url, data, hint)
@@ -299,7 +300,7 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
                         stamp = published_time(data, stamp)
                     if not section:
                         counts["no_section_match"] += 1
-                        db.execute("""UPDATE news.publisher_queue SET status='no_section_match',
+                        db.execute("""UPDATE news.publisher_queue SET status='no_section_match',error=NULL,
                             attempts=attempts+1,next_try=NULL WHERE url=%s""", (url,))
                         continue
                     body = _extract_article(data, name, title)
@@ -313,8 +314,9 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
                         continue
                     status = "unverified"
                 except ERRORS as exc:
+                    reason = failures.code(exc)
                     status = "blocked" if site.stopped or isinstance(exc, PermissionError) else "request_error"
-                record_failure(db, url, status, counts)
+                record_failure(db, url, status, counts, reason)
                 if site.stopped:
                     break
             if pending:
