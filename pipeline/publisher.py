@@ -1,4 +1,5 @@
 """At-least-once relay. No Kafka dependency is imported by the collectors."""
+
 import argparse
 import json
 import os
@@ -17,18 +18,26 @@ def publish_one(db, producer):
         if row is None:
             return False
         event_id, route, source, doc, payload = row
-        producer.send('documents.collected.' + route.lower(),
-                      key=f'{source}:{doc}'.encode(),
-                      value=json.dumps(payload, separators=(',', ':')).encode()).get(timeout=30)
-        db.execute("""UPDATE pipeline.outbox SET published_at=clock_timestamp()
-                      WHERE event_id=%s""", (event_id,))
+        producer.send(
+            'documents.collected.' + route.lower(),
+            key=f'{source}:{doc}'.encode(),
+            value=json.dumps(payload, separators=(',', ':')).encode(),
+        ).get(timeout=30)
+        db.execute(
+            """UPDATE pipeline.outbox SET published_at=clock_timestamp()
+                      WHERE event_id=%s""",
+            (event_id,),
+        )
     return True
 
 
 def run(once):
     with psycopg.connect(os.environ['NEWS_DATABASE_URL'], autocommit=True) as db:
-        producer = KafkaProducer(bootstrap_servers=os.environ['KAFKA_BOOTSTRAP_SERVERS'].split(','),
-                                 acks='all', max_block_ms=10000)
+        producer = KafkaProducer(
+            bootstrap_servers=os.environ['KAFKA_BOOTSTRAP_SERVERS'].split(','),
+            acks='all',
+            max_block_ms=10000,
+        )
         try:
             while True:
                 sent = publish_one(db, producer)

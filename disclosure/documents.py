@@ -10,10 +10,9 @@ from zoneinfo import ZoneInfo
 import requests
 from psycopg.types.json import Jsonb
 
-from pipeline.archive import INVALID, install, validate, verify
-
 from disclosure.__main__ import HERE, api_key, year_before
 from news.database import database
+from pipeline.archive import INVALID, install, validate, verify
 
 ROOT = HERE.parent
 URL = 'https://opendart.fss.or.kr/api/document.xml'
@@ -135,7 +134,7 @@ def run(db, session, end, limit, key):
         ORDER BY (d.status IS NOT NULL), (f.market IN ('Y','K','N')) DESC,
                  f.receipt_date DESC, f.filing_id DESC LIMIT %s
     """, (year_before(end), end, limit)).fetchall()
-    counts = dict(saved=0, missing=0, retry=0)
+    counts = {'saved': 0, 'missing': 0, 'retry': 0}
     print(datetime.now(KST), 'batch', len(pending), flush=True)
     consecutive = 0
     for i, (number, day) in enumerate(pending, 1):
@@ -144,6 +143,8 @@ def run(db, session, end, limit, key):
         if shutil.disk_usage(ROOT).free < 10 * 1024**3:
             raise StopDownload('less than 10 GiB available')
         path = ROOT / 'data' / 'dart' / day.isoformat() / (number + '.zip')
+        if not path.resolve().is_relative_to((ROOT / 'data' / 'dart').resolve()):
+            raise StopDownload('invalid archive destination')
         data, error = download(session, key, number, path)
         status = save(db, number, path, data, error)
         counts[status] += 1

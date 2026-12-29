@@ -1,4 +1,5 @@
 """Immutable DART archive storage shared by collection and reconciliation."""
+
 import hashlib
 import io
 import os
@@ -21,6 +22,10 @@ def validate(data, number):
 
 def install(path, data):
     """Link a complete temporary file without replacing any earlier version."""
+    if path.exists():
+        if path.is_symlink() or path.read_bytes() != data:
+            raise FileExistsError
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent) as temp:
         temp.write(data)
@@ -39,12 +44,17 @@ def verify(root, number, body):
     digest = archive['sha256']
     base = root / 'data' / 'dart'
     path = base / relative
-    if (not re.fullmatch('[0-9]{14}', number)
-            or not re.fullmatch('[0-9]{4}-[0-9]{2}-[0-9]{2}', body['receipt_date'])
-            or not re.fullmatch('[0-9a-f]{64}', digest)
-            or relative not in (f"{body['receipt_date']}/{number}.zip",
-                                f"{body['receipt_date']}/{number}.{digest}.zip")
-            or not path.resolve().is_relative_to(base.resolve())):
+    if (
+        not re.fullmatch('[0-9]{14}', number)
+        or not re.fullmatch('[0-9]{4}-[0-9]{2}-[0-9]{2}', body['receipt_date'])
+        or not re.fullmatch('[0-9a-f]{64}', digest)
+        or relative
+        not in (
+            f'{body["receipt_date"]}/{number}.zip',
+            f'{body["receipt_date"]}/{number}.{digest}.zip',
+        )
+        or not path.resolve().is_relative_to(base.resolve())
+    ):
         raise ValueError('invalid archive path')
     data = path.read_bytes()
     if len(data) != archive['size_bytes'] or hashlib.sha256(data).hexdigest() != digest:

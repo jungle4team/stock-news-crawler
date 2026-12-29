@@ -1,4 +1,5 @@
 """Reconcile a consistent crawler snapshot against a backend completion export."""
+
 import argparse
 import csv
 import os
@@ -21,9 +22,12 @@ def completed_keys(stream):
     for row in reader:
         source, doc, version = (row[k] for k in COLUMNS)
         pattern = '[0-9]{14}' if source == 'DART' else '[1-9][0-9]*'
-        if (None in row or source not in ('DART', 'PUBLISHER', 'NAVER')
-                or not re.fullmatch(pattern, doc or '')
-                or not re.fullmatch('[1-9][0-9]*', version or '')):
+        if (
+            None in row
+            or source not in ('DART', 'PUBLISHER', 'NAVER')
+            or not re.fullmatch(pattern, doc or '')
+            or not re.fullmatch('[1-9][0-9]*', version or '')
+        ):
             raise ValueError(f'invalid completion key at line {reader.line_num}')
         yield source, doc, int(version)
 
@@ -74,14 +78,18 @@ def reconcile(reader, writer, completed, root=ROOT):
                         continue
                 # Short independent commits. A live writer may already have won.
                 with writer.transaction():
-                    writer.execute("""INSERT INTO pipeline.snapshots
+                    writer.execute(
+                        """INSERT INTO pipeline.snapshots
                         VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                        (src, doc, version, kind, mode, Jsonb(body)))
+                        (src, doc, version, kind, mode, Jsonb(body)),
+                    )
                     if not done:
-                        result = writer.execute("""SELECT pipeline.enqueue(s,'BACKFILL')
+                        result = writer.execute(
+                            """SELECT pipeline.enqueue(s,'BACKFILL')
                             FROM pipeline.snapshots s WHERE source=%s AND document_id=%s
                             AND document_version=%s AND input=%s""",
-                            (src, doc, version, Jsonb(body))).fetchone()
+                            (src, doc, version, Jsonb(body)),
+                        ).fetchone()
                         registered += bool(result and result[0])
     return registered, invalid
 
