@@ -1,19 +1,18 @@
 """Download original OpenDART archives for a completed year of filing metadata."""
 import argparse
 import hashlib
-import io
 import re
 import shutil
 import time
-import zipfile
-import zlib
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import requests
+from psycopg.types.json import Jsonb
 
 from disclosure.__main__ import HERE, api_key, year_before
 from news.database import database
+from pipeline.archive import INVALID, install, validate, verify
 
 ROOT = HERE.parent
 URL = 'https://opendart.fss.or.kr/api/document.xml'
@@ -24,20 +23,14 @@ class StopDownload(Exception):
     pass
 
 
-def validate(data, number):
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        if not any(f.filename.lower() == number + '.xml' and f.file_size > 0
-                   for f in archive.infolist()):
-            raise zipfile.BadZipFile('missing primary file')
-        if archive.testzip() is not None:
-            raise zipfile.BadZipFile('invalid CRC')
-
-
 def download(session, key, number, path):
     if path.exists():
         data = path.read_bytes()
-        validate(data, number)
-        return data, None
+        try:
+            validate(data, number)
+            return data, None
+        except INVALID:
+            pass  # Fetch a replacement without overwriting the damaged file.
     error = 'network'
     for delay in (0.25, 3, 10):
         time.sleep(delay)
@@ -65,29 +58,67 @@ def download(session, key, number, path):
             continue
         try:
             validate(data, number)
-        except (zipfile.BadZipFile, zlib.error, EOFError):
+        except INVALID:
             error = 'bad_zip'
             continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix('.part')
-        temp.write_bytes(data)
-        temp.replace(path)
+        if not path.exists():
+            install(path, data)
         return data, None
     return None, error
 
 
-def save(db, number, path, data, error):
+def capture(db, number, route):
+    row = db.execute("""SELECT collection_mode,input FROM disclosure.archive_candidates
+                        WHERE filing_id=%s""", (number,)).fetchone()
+    if not row:
+        raise ValueError('no saved archive candidate')
+    mode, body = row
+    verify(ROOT, number, body)
+    db.execute("SELECT pipeline.capture('DART',%s,%s,%s,%s)",
+               (number, mode, Jsonb(body), route))
+
+
+def save(db, number, path, data, error, *, mode='BACKFILL'):
     status = 'saved' if data else ('missing' if error in ('013', '014') else 'retry')
-    db.execute("""
-        INSERT INTO disclosure.documents
-            (source, filing_id, status, file_path, size_bytes, sha256, error_code)
-        VALUES ('DART', %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (source, filing_id) DO UPDATE SET
-            status=excluded.status, file_path=excluded.file_path,
-            size_bytes=excluded.size_bytes, sha256=excluded.sha256,
-            error_code=excluded.error_code, checked_at=now()
-    """, (number, status, str(path.relative_to(ROOT)) if data else None,
-          len(data) if data else None, hashlib.sha256(data).hexdigest() if data else None, error))
+    digest = None
+    if data:
+        validate(data, number)
+        digest = hashlib.sha256(data).hexdigest()
+        base = ROOT / 'data' / 'dart'
+        if (not re.fullmatch('[0-9]{14}', number) or path.name != number + '.zip'
+                or path.parent.parent != base or not path.resolve().is_relative_to(base.resolve())):
+            raise ValueError('invalid destination')
+        try:
+            install(path, data)
+        except FileExistsError:
+            path = path.with_suffix('.' + digest + '.zip')
+            install(path, data)
+
+    with db.transaction():
+        db.execute("""SELECT 1 FROM disclosure.filings
+                      WHERE source='DART' AND filing_id=%s FOR UPDATE""", (number,))
+        previous = db.execute("""SELECT status FROM disclosure.documents
+            WHERE source='DART' AND filing_id=%s""", (number,)).fetchone()
+        if previous == ('saved',):
+            if not data:
+                return status  # A failed refresh must not erase the last good archive.
+            if not db.execute("""SELECT 1 FROM pipeline.snapshots
+                    WHERE source='DART' AND document_id=%s""", (number,)).fetchone():
+                capture(db, number, None)
+        db.execute("""
+            INSERT INTO disclosure.documents AS d
+                (source, filing_id, status, file_path, size_bytes, sha256, error_code, collection_mode)
+            VALUES ('DART', %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (source, filing_id) DO UPDATE SET
+                status=excluded.status, file_path=excluded.file_path,
+                size_bytes=excluded.size_bytes, sha256=excluded.sha256,
+                collection_mode=CASE WHEN d.status='saved' THEN d.collection_mode
+                                     ELSE excluded.collection_mode END,
+                error_code=excluded.error_code, checked_at=now()
+        """, (number, status, str(path.relative_to(ROOT)) if data else None,
+              len(data) if data else None, digest, error, mode if data else None))
+        if data:
+            capture(db, number, mode)
     return status
 
 
@@ -103,7 +134,7 @@ def run(db, session, end, limit, key):
         ORDER BY (d.status IS NOT NULL), (f.market IN ('Y','K','N')) DESC,
                  f.receipt_date DESC, f.filing_id DESC LIMIT %s
     """, (year_before(end), end, limit)).fetchall()
-    counts = dict(saved=0, missing=0, retry=0)
+    counts = {'saved': 0, 'missing': 0, 'retry': 0}
     print(datetime.now(KST), 'batch', len(pending), flush=True)
     consecutive = 0
     for i, (number, day) in enumerate(pending, 1):
@@ -112,6 +143,8 @@ def run(db, session, end, limit, key):
         if shutil.disk_usage(ROOT).free < 10 * 1024**3:
             raise StopDownload('less than 10 GiB available')
         path = ROOT / 'data' / 'dart' / day.isoformat() / (number + '.zip')
+        if not path.resolve().is_relative_to((ROOT / 'data' / 'dart').resolve()):
+            raise StopDownload('invalid archive destination')
         data, error = download(session, key, number, path)
         status = save(db, number, path, data, error)
         counts[status] += 1
@@ -122,11 +155,38 @@ def run(db, session, end, limit, key):
             raise StopDownload('five consecutive failed downloads')
 
 
+def recover(db, number, digest, mode):
+    """Replay a specific interrupted write, never guess which ZIP was intended."""
+    if not re.fullmatch('[0-9]{14}', number) or not re.fullmatch('[0-9a-f]{64}', digest):
+        raise ValueError('expected filing ID and sha256')
+    with db.transaction():
+        day, = db.execute("""SELECT receipt_date FROM disclosure.filings
+            WHERE source='DART' AND filing_id=%s FOR UPDATE""", (number,)).fetchone()
+        base = ROOT / 'data' / 'dart'
+        path = base / day.isoformat() / (number + '.zip')
+        for candidate in (path, path.with_suffix('.' + digest + '.zip')):
+            if not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
+                continue
+            data = candidate.read_bytes()
+            if hashlib.sha256(data).hexdigest() == digest:
+                return save(db, number, path, data, None, mode=mode)
+        raise ValueError('no matching local archive')
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--as-of', type=date.fromisoformat, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--as-of', type=date.fromisoformat)
+    action.add_argument('--recover', nargs=2, metavar=('FILING_ID', 'SHA256'))
+    parser.add_argument('--recovery-mode', choices=('REALTIME', 'BACKFILL'))
     parser.add_argument('--limit', type=int, default=20000)
     args = parser.parse_args()
+    if args.recover:
+        if not args.recovery_mode:
+            parser.error('--recover requires --recovery-mode')
+        with database() as db:
+            recover(db, *args.recover, args.recovery_mode)
+        return
     key = api_key()
     with database() as db, requests.Session() as session:
         try:
