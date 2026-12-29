@@ -1,0 +1,102 @@
+"""Reconcile a consistent crawler snapshot against a backend completion export."""
+import argparse
+import csv
+import os
+import re
+from pathlib import Path
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from pipeline.archive import INVALID, verify
+
+ROOT = Path(__file__).resolve().parents[1]
+COLUMNS = ['source', 'document_id', 'document_version']
+
+
+def completed_keys(stream):
+    reader = csv.DictReader(stream)
+    if reader.fieldnames != COLUMNS:
+        raise ValueError('expected source,document_id,document_version')
+    for row in reader:
+        source, doc, version = (row[k] for k in COLUMNS)
+        pattern = '[0-9]{14}' if source == 'DART' else '[1-9][0-9]*'
+        if (None in row or source not in ('DART', 'PUBLISHER', 'NAVER')
+                or not re.fullmatch(pattern, doc or '')
+                or not re.fullmatch('[1-9][0-9]*', version or '')):
+            raise ValueError(f'invalid completion key at line {reader.line_num}')
+        yield source, doc, int(version)
+
+
+CANDIDATES = """
+WITH candidates AS (
+    SELECT * FROM pipeline.snapshots
+    UNION ALL
+    SELECT a.source,a.id::text,1,'NEWS',a.collection_mode,pipeline.news_input(a)
+    FROM news.news_articles a
+    WHERE NOT EXISTS (SELECT FROM pipeline.snapshots s
+                      WHERE s.source=a.source AND s.document_id=a.id::text)
+    UNION ALL
+    SELECT 'DART',d.filing_id,1,'DISCLOSURE',d.collection_mode,d.input
+    FROM disclosure.archive_candidates d
+    WHERE NOT EXISTS (SELECT FROM pipeline.snapshots s
+                      WHERE s.source='DART' AND s.document_id=d.filing_id)
+)
+SELECT c.*, done.source IS NOT NULL FROM candidates c
+LEFT JOIN completed done USING(source,document_id,document_version)
+WHERE c.input IS NOT NULL AND NOT EXISTS (
+    SELECT FROM pipeline.outbox o WHERE o.source=c.source AND o.document_id=c.document_id
+    AND o.document_version=c.document_version AND o.event_type='documents.collected')
+"""
+
+
+def reconcile(reader, writer, completed, root=ROOT):
+    if completed is None:
+        raise ValueError('backend completion export required')
+    registered = invalid = 0
+    with reader.transaction():
+        reader.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        reader.execute("""CREATE TEMP TABLE completed(source text,document_id text,
+                       document_version integer) ON COMMIT DROP""")
+        with reader.cursor().copy('COPY completed FROM STDIN') as copy:
+            for key in completed:
+                copy.write_row(key)
+        reader.execute('CREATE INDEX ON completed(source,document_id,document_version)')
+        reader.execute('ANALYZE completed')
+        with reader.cursor('initial_documents') as rows:
+            rows.execute(CANDIDATES)
+            for src, doc, version, kind, mode, body, done in rows:
+                if kind == 'DISCLOSURE':
+                    try:
+                        verify(root, doc, body)
+                    except INVALID + (OSError,):
+                        invalid += 1
+                        continue
+                # Short independent commits. A live writer may already have won.
+                with writer.transaction():
+                    writer.execute("""INSERT INTO pipeline.snapshots
+                        VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                        (src, doc, version, kind, mode, Jsonb(body)))
+                    if not done:
+                        result = writer.execute("""SELECT pipeline.enqueue(s,'BACKFILL')
+                            FROM pipeline.snapshots s WHERE source=%s AND document_id=%s
+                            AND document_version=%s AND input=%s""",
+                            (src, doc, version, Jsonb(body))).fetchone()
+                        registered += bool(result and result[0])
+    return registered, invalid
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--completed', type=Path, required=True)
+    args = parser.parse_args()
+    url = os.environ['NEWS_DATABASE_URL']
+    with args.completed.open(encoding='utf-8', newline='') as stream, (
+            psycopg.connect(url, autocommit=True)) as reader, psycopg.connect(
+                url, autocommit=True) as writer:
+        count, invalid = reconcile(reader, writer, completed_keys(stream))
+    print('registered', count, 'invalid archives', invalid)
+
+
+if __name__ == '__main__':
+    main()

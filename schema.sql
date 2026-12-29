@@ -176,7 +176,12 @@ BEGIN
     INSERT INTO pipeline.snapshots VALUES (
         src, doc, coalesce(v.document_version,0)+1,
         CASE WHEN src='DART' THEN 'DISCLOSURE' ELSE 'NEWS' END, mode, body)
-    RETURNING * INTO v;
+    ON CONFLICT DO NOTHING RETURNING * INTO v;
+    IF NOT FOUND THEN
+        -- A concurrent initial import can only seed the same legacy v1.
+        IF route IS NULL THEN RETURN; END IF;
+        RAISE EXCEPTION 'unexpected concurrent snapshot' USING ERRCODE='40001';
+    END IF;
     IF route IS NOT NULL THEN PERFORM pipeline.enqueue(v,route); END IF;
 END $$;
 
