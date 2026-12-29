@@ -107,4 +107,4 @@ CREATE TABLE IF NOT EXISTS news.fn_lifetag (
     day date NOT NULL, title text NOT NULL, path text NOT NULL,
     checked_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (day,title)
-);\n
+);
