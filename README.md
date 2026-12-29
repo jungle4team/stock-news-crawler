@@ -90,6 +90,10 @@ psql -X -1 -v ON_ERROR_STOP=1 "${NEWS_DATABASE_URL:-postgresql://localhost:5432/
 - 기본 실행과 `--pending-only`는 언론사 목록을 조회하고 본문 대기열을 처리한다.
 - `.venv/bin/python -m unittest -v`로 네트워크 없이 검증 규칙을 테스트한다.
 
+## 원문 버전과 Outbox
+
+[뉴스 저장과 AI 워커 조회](docs/outbox.md)에서 스키마 적용과 합성 기사 등록을 확인할 수 있다.
+
 ## 실시간 수집 옵션
 
 기본 실행은 한 번 조회하고 종료한다. `--watch`는 59개 매체를 계속 조회하며 지정한 단일 피드만 더 자주 확인한다. 기존 5분 예약과 상시 실행은 같은 잠금을 사용한다. 상시 실행을 끝내려면 Ctrl+C를 누른다.
