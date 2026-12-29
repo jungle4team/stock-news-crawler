@@ -58,7 +58,7 @@ progress{width:100%;height:14px;accent-color:#087e70;margin:14px 0}
  <div id="queueSummary"></div>
  <small>최장 대기는 최초 등록부터 계산합니다. 등록 시각이 없는 URL은 다음 시도 예정 시각으로 확인할 수 있는 최소 시간만 반영합니다.</small>
  <details><summary>매체별 대기와 처리 결과</summary><div id="queueDetails"></div></details>
- <p class="muted">처리 완료는 제외·보류·최종 실패를 포함합니다. 중복률은 신규 본문 저장과 기존 본문 재사용을 합한 건수 중 재사용 비율입니다. 지연은 등록 시각이 있는 신규 저장만 집계하며 발행 → 등록은 실시간만 측정합니다.</p>
+ <p class="muted">과거 큐는 매체별 최근 1시간 최종 처리율과 재시도 기한으로 추정합니다. 16건 미만은 표본 부족입니다. 처리 완료는 제외·보류·최종 실패를 포함합니다. 중복률은 신규 본문 저장과 기존 본문 재사용을 합한 건수 중 재사용 비율입니다. 지연은 등록 시각이 있는 신규 저장만 집계하며 발행 → 등록은 실시간만 측정합니다.</p>
 </section>
 <section>
  <div class="row"><h2>언론사 HTTP 응답 시간</h2><select id="timingMode" aria-label="요청 지연 수집 경로"><option value="both">전체 경로</option><option value="live">실시간</option><option value="history">과거</option></select></div>
@@ -184,11 +184,13 @@ function queueView(){
  }
  function table(rows,detail){
   if(!rows.length)return '<p class="muted">대기 및 최근 처리 기록 없음</p>'
-  return grid(['경로','대기','최장 대기','등록 미기록','처리 완료','신규 저장','재사용','중복률','발행 → 등록 p95','등록 → 저장 p95','저장 지연 표본'],rows.map(r=>{
+  return grid(['경로','대기','최장 대기','등록 미기록','처리 완료','과거 큐 예상 완료 (KST)','신규 저장','재사용','중복률','발행 → 등록 p95','등록 → 저장 p95','저장 지연 표본'],rows.map(r=>{
    const total=r.duplicates+r.fresh
    const wait=!r.waiting?'—':r.unknown&&r.age<=0?'미상':duration(r.age)+(r.unknown?' 이상':'')
+   const eta = r.mode!=='history'||!detail||!r.waiting?'—':!data.history_lock?'중단':
+     r.eta_seconds==null?'표본 부족':kstAt(Date.parse(data.ts)+r.eta_seconds*1000)
    return [(detail?r.publisher+' · ':'')+modeLabel(r.mode),num(r.waiting),wait,num(r.unknown),
-    num(r.completed),num(r.fresh),num(r.duplicates),total?(100*r.duplicates/total).toFixed(1)+'%':'—',
+    num(r.completed),eta,num(r.fresh),num(r.duplicates),total?(100*r.duplicates/total).toFixed(1)+'%':'—',
     duration(r.discovery_p95),duration(r.save_p95),num(r.measured)]
   }))
  }
@@ -274,10 +276,14 @@ function heading(title,text,warn=false){
 }
 const kstAt=ms=>new Date(ms+9*3600000).toISOString().slice(0,16).replace('T',' ')
 function historyEstimate(){
- const waiting=sum(data.history,'pending'), hourly=sum(data.articles.filter(r=>r.mode==='BACKFILL'),'hour')
- if(!waiting)return '대기 URL 없음'
- if(!data.history_lock||!hourly)return '예상 완료 시각 산출 대기'
- return '현재 대기열 예상 완료 '+kstAt(Date.parse(data.ts)+waiting/hourly*3600000)+' KST · 최근 1시간 저장 '+num(hourly)+'건 기준. 추가 발견·제외 URL과 후속 작업은 반영하지 않습니다.'
+ const forecast=data.forecast
+ const discovery=data.lists.some(r=>r.status==='pending'&&r.n>0)?' · 목록 탐색 중, 신규 유입 제외':''
+ if(!sum(data.history,'pending'))return '대기 URL 없음'+discovery
+ if(!data.history_lock)return '예상 완료 시각 산출 대기'+discovery
+ if(!forecast)return '예상 완료 시각 산출 대기 · 표본 부족 또는 계측 미확인'+discovery
+ const coverage=forecast.insufficient?'측정 가능 매체만 추정 · 표본 부족 '+num(forecast.insufficient)+'곳 제외':'현재 대기분'
+ return coverage+' · 예상 완료 '+kstAt(Date.parse(data.ts)+forecast.seconds*1000)+' KST · 가장 늦은 매체 '+esc(forecast.publisher)+discovery
+
 }
 function dartEstimate(d,remaining){
  if(!remaining)return '현재 대기 원문 처리 완료'
