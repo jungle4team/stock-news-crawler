@@ -41,6 +41,23 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(t.metrics(7)["calls"], [])
             t._local.conn.close()
 
+    def test_latest_macro_run(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as root:
+            path = Path(root) / 'macro.log'
+            self.assertIsNone(monitor.macro_run(path))
+            path.write_text("""INFO Starting incremental update 2026-12-29T09:00:00
+INFO USD_KRW after=2026-12-20 inserted=3
+INFO Finished inserted=3 failed=0
+INFO Starting incremental update 2026-12-29T13:00:00
+INFO US_CPI after=2026-11-01 inserted=0
+ERROR WTI_SPOT failed, will retry from the last saved date
+""")
+            run = monitor.macro_run(path)
+            self.assertEqual(run['results'], {'US_CPI': 0, 'WTI_SPOT': None})
+            self.assertFalse(run['finished'])
+
     def test_log_missing(self):
         self.assertIsNone(monitor.log_age("missing-monitor-test.log"))
 
@@ -82,6 +99,12 @@ class MonitorTests(unittest.TestCase):
                 page.screenshot(path=os.environ['MONITOR_PREVIEW'])
             page.set_viewport_size({"width":375,"height":800})
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth"))
+            for view in ('dart', 'macro', 'newsView'):
+                page.click(f'[data-view="{view}"]')
+                self.assertTrue(page.is_visible('#' + view))
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth"))
+            self.assertIn('공시 목록', page.inner_text('#dart'))
+            self.assertEqual(page.locator('#macro table').first.locator('tbody tr').count(), len(monitor.CODES))
             sample = page.request.get(url+'api/status').json()
             sample['errors']=[dict(mode='history',publisher='매일경제',reason='HTTP 404 페이지 없음',n=7,final=True,lifetag=0),
                               dict(mode='history',publisher='매일경제',reason='HTTP 429 호출 제한',n=2,final=False,lifetag=0)]

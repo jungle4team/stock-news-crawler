@@ -2,7 +2,11 @@
 import json
 import logging
 import time
-from datetime import datetime
+import re
+import psycopg
+from macro.incremental import CODES
+from macro.schedule import LOG
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -26,6 +30,84 @@ def log_age(*files):
         except OSError:
             pass
     return max(0, int(time.time()-max(timestamps))) if timestamps else None
+
+
+def macro_run(path):
+    """Read only structured results from the last scheduled run."""
+    try:
+        with path.open("rb") as log:
+            log.seek(max(0, log.seek(0, 2) - 65536))
+            tail = log.read().decode(errors="replace")
+    except OSError:
+        return None
+    _, marker, latest = tail.rpartition("INFO Starting incremental update ")
+    if not marker:
+        return None
+    start = re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", latest)
+    if not start:
+        return None
+    results = {code: int(n) for code, n in re.findall(
+        r"INFO (\w+) after=[\d-]+ inserted=(\d+)", latest)}
+    for code in re.findall(r"ERROR (\w+) failed, will retry", latest):
+        results[code] = None
+    return dict(start=start.group(), results=results,
+                finished=bool(re.search(r"INFO Finished inserted=\d+ failed=\d+", latest)))
+
+
+def disclosure_status(rows):
+    counts = rows("""
+        SELECT count(*) AS total, min(receipt_date) AS first, max(receipt_date) AS last
+        FROM disclosure.filings WHERE source='DART'""")[0]
+    counts.update(rows("""
+        SELECT count(*) AS days, max(receipt_date)-min(receipt_date)+1-count(*) AS gaps,
+               max(completed_at) AS completed
+        FROM disclosure.crawl_progress WHERE source='DART'""")[0])
+    if rows("SELECT to_regclass('disclosure.documents') AS docs")[0]["docs"] is None:
+        return counts
+    counts.update(rows("""
+        SELECT count(*) FILTER (WHERE status='saved') AS saved,
+               count(*) FILTER (WHERE status='missing') AS missing,
+               count(*) FILTER (WHERE status='retry') AS retry,
+               count(*) FILTER (WHERE status='saved' AND checked_at >= now()-interval '24 hours') AS recent,
+               max(checked_at) AS checked, sum(size_bytes)::bigint AS bytes
+        FROM disclosure.documents WHERE source='DART'""")[0])
+    counts["active"] = rows("""
+        SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND granted
+            AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+            AND objsubid=1 AND (classid::bigint << 32 | objid::bigint)
+                = hashtext('disclosure.documents')::bigint) AS active""")[0]["active"]
+    counts["latest"] = rows("""
+        SELECT receipt_date,corp_name,report_name,coalesce(status,'pending') AS status
+        FROM disclosure.filings LEFT JOIN disclosure.documents USING (source,filing_id)
+        WHERE source='DART' ORDER BY receipt_date DESC,filing_id DESC LIMIT 10""")
+    return counts
+
+
+def macro_status(rows):
+    series = rows("""
+        SELECT DISTINCT ON (indicator_code) indicator_code, frequency, unit,
+               actual_value::text AS value, upper_value::text AS upper_value,
+               reference_date, status, collected_at, released_at, source,
+               count(*) OVER w AS total,
+               count(*) FILTER (WHERE status='unavailable') OVER w AS unavailable
+        FROM macro.economic_indicators
+        WINDOW w AS (PARTITION BY indicator_code)
+        ORDER BY indicator_code,reference_date DESC""")
+    by_code = {r["indicator_code"]: r for r in series}
+    return dict(series=[by_code.get(code, dict(indicator_code=code, total=0, unavailable=0))
+                        for code in CODES], run=macro_run(LOG))
+
+
+def optional_status(db, query, rows):
+    # A missing schema or a timeout must not abort the news snapshot.
+    try:
+        with db.transaction():
+            return query(rows)
+    except psycopg.errors.UndefinedTable:
+        return {"error": "수집 테이블이 없습니다. 초기 적재 여부를 확인하세요."}
+    except psycopg.Error as exc:
+        logging.warning("%s failed (%s)", query.__name__, type(exc).__name__)
+        return {"error": "조회 실패 · DB 권한과 쿼리 실행 시간을 확인하세요."}
 
 
 def snapshot():
@@ -113,14 +195,17 @@ def snapshot():
             SELECT publisher,count(*) AS n,min(id) AS first_id,max(id) AS last_id
             FROM sample GROUP BY publisher,fingerprint HAVING count(DISTINCT title)>1
             ORDER BY n DESC,last_id DESC""")
-    return dict(ts=now,run=run,live_lock=2 in locks,history_lock=3 in locks,
+        dart = optional_status(db, disclosure_status, rows)
+        macro = optional_status(db, macro_status, rows)
+        macro["active"] = 4 in locks
+    return dict(ts=now,dart=dart,macro=macro,run=run,live_lock=2 in locks,history_lock=3 in locks,
                 live_age=log_age("body.log"),history_age=log_age("history.log","history-continuation.log"),
                 articles=articles,series=series,errors=errors,live=live,history=history,lists=lists,flags=suspicious,
                 checkpoints=checkpoints,daily=daily,duplicates=duplicates,metrics=metrics(args[0]))
 
 
 def encode(value):
-    if isinstance(value, datetime):
+    if isinstance(value, date):
         return value.isoformat()
     raise TypeError(type(value))
 
