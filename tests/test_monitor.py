@@ -95,6 +95,8 @@ ERROR WTI_SPOT failed, will retry from the last saved date
             self.assertIn('429', page.inner_text('#limits'))
             self.assertIn('최장 대기', page.inner_text('#queueSummary'))
             self.assertIn('중복률', page.inner_text('#queueSummary'))
+            page.get_by_text('매체별 대기와 처리 결과', exact=True).click()
+            self.assertIn('과거 큐 예상 완료', page.inner_text('#queueDetails'))
             page.select_option('#timingMode','history')
             self.assertTrue(page.inner_text('#timings'))
             self.assertNotIn('실시간',page.inner_text('#timings'))

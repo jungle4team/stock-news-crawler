@@ -217,6 +217,7 @@ def queue_metrics(rows, run_id):
             count(*) FILTER(WHERE pending AND first_seen_at IS NULL) AS unknown,
             floor(extract(epoch FROM now()-min(coalesce(first_seen_at,next_try))
                 FILTER(WHERE pending)))::bigint AS age,
+            ceil(extract(epoch FROM max(next_try) FILTER(WHERE pending)-now()))::bigint AS deferred_until,
             count(*) FILTER(WHERE NOT pending) AS completed,
             count(*) FILTER(WHERE fresh) AS fresh,
             count(*) FILTER(WHERE duplicate) AS duplicates,
@@ -229,6 +230,23 @@ def queue_metrics(rows, run_id):
                 FILTER(WHERE fresh AND first_seen_at>=published_at) AS discovery_p95
         FROM items GROUP BY GROUPING SETS ((mode),(mode,publisher))
         ORDER BY waiting DESC,completed DESC,mode,publisher""", (run_id,))
+
+
+def history_forecast(queues, window=3600):
+    """Forecast only work already discovered. A cold outlet must stay visible."""
+    if not isinstance(queues, list):
+        return None
+    pending = [r for r in queues if r["mode"] == "history" and r["publisher"] and r["waiting"]]
+    for r in pending:
+        if r["completed"] >= 16:
+            seconds = r["waiting"] * window / r["completed"]
+            r["eta_seconds"] = max(round(seconds), r.get("deferred_until") or 0)
+    measured = [r for r in pending if "eta_seconds" in r]
+    if not measured:
+        return None
+    slowest = max(measured, key=lambda r: r["eta_seconds"])
+    return dict(seconds=slowest["eta_seconds"], publisher=slowest["publisher"],
+                insufficient=len(pending)-len(measured))
 
 
 def snapshot():
@@ -323,7 +341,8 @@ def snapshot():
     alerts = collection_health(now, dart, macro)
     if run and not run["finished_at"]:
         alerts.extend(rules_alerts(now))
-    return dict(ts=now,queues=queues,dart=dart,macro=macro,alerts=alerts,run=run,live_lock=2 in locks,history_lock=3 in locks,
+    forecast = history_forecast(queues)
+    return dict(ts=now,forecast=forecast,queues=queues,dart=dart,macro=macro,alerts=alerts,run=run,live_lock=2 in locks,history_lock=3 in locks,
                 live_age=log_age("body.log"),history_age=log_age("history.log","history-continuation.log"),
                 articles=articles,series=series,errors=errors,live=live,history=history,lists=lists,flags=suspicious,
                 checkpoints=checkpoints,daily=daily,duplicates=duplicates,metrics=metrics(args[0]))

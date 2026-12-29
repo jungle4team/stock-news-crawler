@@ -4,10 +4,12 @@ from news import telemetry, failures, lifetag
 import gzip
 import html
 import json
+import math
+from dataclasses import dataclass
 import re
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urljoin
@@ -158,13 +160,33 @@ def initialize(db):
         return run
 
 
-def xml_links(data):
+def sitemap_rows(data, *, include_title=False):
     if data.startswith(b'\x1f\x8b'):
         data = gzip.decompress(data)
     root=etree.fromstring(data,etree.XMLParser(resolve_entities=False,no_network=True,recover=True))
     if root is None or etree.QName(root).localname not in ('urlset','sitemapindex'):
         raise ValueError('not a sitemap')
-    return [t.strip() for t in root.xpath('./*/*[local-name()="loc"]/text()')]
+    news = "{http://www.google.com/schemas/sitemap-news/0.9}"
+    for entry in root:
+        url = entry.findtext("{*}loc", "").strip()
+        if not url:
+            continue
+        # lastmod and calendar-only dates cannot establish the publication instant.
+        dates = entry.findall(f"{news}news/{news}publication_date")
+        stamp = None
+        if len(dates) == 1 and dates[0].text:
+            raw = dates[0].text.strip()
+            if not raw.endswith("-00:00") and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", raw):
+                try:
+                    stamp = datetime.fromisoformat(raw).astimezone(KST)
+                except (ValueError, OverflowError):
+                    pass
+        title = entry.findtext(".//{*}title", "").strip() if include_title else None
+        yield html.unescape(title) if title else None, stamp, url
+
+
+def xml_links(data):
+    return [url for _, _, url in sitemap_rows(data)]
 
 
 def press_rows(data, origin, end):
@@ -223,9 +245,8 @@ def page_rows(site, name, kind, pattern, day, page, end):
         return list(press_rows(data,site.origin,end)),None
     if kind=="feed":
         return list(feed_entries(data)),hint
-    if name in ("머니투데이","KBS","중앙일보"):
-        return list(feed_entries(data)),None
-    return [(None,None,url) for url in xml_links(data)
+    titles = name in ("머니투데이","KBS","중앙일보")
+    return [(title,stamp,url) for title,stamp,url in sitemap_rows(data, include_title=titles)
             if not (name=="조선비즈" and re.match(r"https://biz[.]chosun[.]com/(en|jp|cn)/",url))],None
 
 
@@ -375,9 +396,19 @@ def live(db):
         AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))""").fetchone()[0]
 
 
-# work() submits at most one worker per publisher in each batch.
+# dispatch() keeps a single active worker per origin.
+_NEXT_REQUEST = {}
 _RULES = {}
 _RULE_FAILURES = {}
+
+
+def defer_publisher(db, run, name, delay):
+    # Persist the cooldown across restarts. Never shorten an existing deadline.
+    with db.transaction():
+        for table in ("crawl_progress", "history_queue"):
+            db.execute(f"""UPDATE news.{table} SET next_try=now()+make_interval(secs=>%s)
+                WHERE run_id=%s AND publisher=%s AND status='pending'
+                AND next_try < now()+make_interval(secs=>%s)""", (delay, run, name, delay))
 
 
 def history_rules(db, site, name, run):
@@ -393,12 +424,7 @@ def history_rules(db, site, name, run):
         transient = failures.code(exc) in ("timeout", "network")
         delay = max(60 * 2 ** (failures_so_far - 1) if transient else 1800,
                     int(site.retry_after) + 1)
-        # Persist the cooldown across restarts. No URL or list was attempted.
-        with db.transaction():
-            for table in ("crawl_progress", "history_queue"):
-                db.execute(f"""UPDATE news.{table} SET next_try=now()+make_interval(secs=>%s)
-                    WHERE run_id=%s AND publisher=%s AND status='pending'
-                    AND next_try < now()+make_interval(secs=>%s)""", (delay, run, name, delay))
+        defer_publisher(db, run, name, delay)
         print(datetime.now(KST).isoformat(), name, "rules", type(exc).__name__,
               failures.code(exc), "retry in", delay, flush=True)
         return False
@@ -410,6 +436,8 @@ def history_rules(db, site, name, run):
 def worker(name, run, start, end):
     site=Publisher(FEEDS[name][0])
     site.monitor_source = (name, "history")
+    site.next_request = _NEXT_REQUEST.get(site.origin, 0)
+    units = 0
     try:
         with database() as db:
             if live(db):
@@ -418,7 +446,7 @@ def worker(name, run, start, end):
                 return
             # Bound the discovery lead for large monthly or daily sitemaps.
             full=db.execute("""SELECT EXISTS(SELECT 1 FROM news.history_queue
-                WHERE run_id=%s AND publisher=%s AND status='pending' OFFSET 5000)""",(run,name)).fetchone()[0]
+                WHERE run_id=%s AND publisher=%s AND status='pending' AND next_try<=now() OFFSET 5000)""",(run,name)).fetchone()[0]
             tasks=[] if full else db.execute("""SELECT id,kind,pattern,day,page,last_url FROM news.crawl_progress
                 WHERE run_id=%s AND publisher=%s AND status='pending' AND next_try<=now()
                 ORDER BY next_try,id LIMIT 6""",(run,name)).fetchall()
@@ -426,21 +454,128 @@ def worker(name, run, start, end):
                 if site.stopped or live(db):
                     break
                 scan(db,site,name,run,start,end,task)
+                units += 1
             jobs=db.execute("""SELECT url,title,stamp,hint FROM news.history_queue
                 WHERE run_id=%s AND publisher=%s AND status='pending' AND next_try<=now()
                 ORDER BY stamp ASC NULLS LAST,next_try,url LIMIT 32""",(run,name)).fetchall()
-            if name == lifetag.FN and not site.stopped and any(t and s for _,t,s,_ in jobs):
+            if name == lifetag.FN and not site.stopped and any(t and s for _,t,s,_ in jobs) and not live(db):
                 lifetag.refresh(db, "history")
             for row in jobs:
                 if site.stopped or live(db):
                     break
                 article(db,site,name,run,start,end,row)
+                units += 1
             if site.stopped:
-                for table in ("crawl_progress","history_queue"):
-                    db.execute(f"""UPDATE news.{table} SET next_try=now()+interval '30 minutes'
-                        WHERE run_id=%s AND publisher=%s AND status='pending' AND next_try<=now()""",(run,name))
+                defer_publisher(db, run, name, max(1800, int(site.retry_after)+1))
+            return units
     finally:
+        _NEXT_REQUEST[site.origin] = site.next_request
         site.session.close()
+
+
+SLOTS = 12
+
+
+@dataclass
+class Backlog:
+    due: datetime
+    depth: int
+    oldest: datetime
+    skipped: int = 0
+    seconds_per_job: float = 1.0
+
+    def priority(self, now):
+        # Both boosts are bounded. Skipped turns eventually beat any backlog.
+        age = max(0, (now-self.oldest).total_seconds())
+        return self.skipped + min(12, math.log2(1+self.depth*self.seconds_per_job/32)) + min(2, age/3600)
+
+
+def backlogs(db, run, names=None):
+    # Refresh only the publishers whose worker returned. The session lock
+    # makes work() the only producer of new tasks for this run.
+    restrict = "" if names is None else " AND publisher=ANY(%s)"
+    args = (run,) if names is None else (run, names)
+    rows = db.execute(f"""
+        SELECT publisher,min(due),sum(depth)::bigint,min(oldest) FROM (
+          SELECT publisher,min(next_try) due,count(*) depth,min(next_try) oldest
+          FROM news.crawl_progress WHERE run_id=%s AND status='pending'{restrict}
+          GROUP BY publisher UNION ALL
+          SELECT publisher,min(next_try),count(*),min(coalesce(first_seen_at,next_try))
+          FROM news.history_queue WHERE run_id=%s AND status='pending'{restrict}
+          GROUP BY publisher
+        ) q GROUP BY publisher""", args+args).fetchall()
+    return {name: Backlog(due, depth, oldest) for name,due,depth,oldest in rows}
+
+
+def choose(pending, active, now):
+    if len(active) >= SLOTS:
+        return []
+    busy = {FEEDS[name][0] for name in active}
+    ready = [n for n,b in pending.items() if b.due <= now and n not in active]
+    ready.sort(key=lambda n: (-pending[n].priority(now), pending[n].due, n))
+    chosen = []
+    for name in ready:
+        host = FEEDS[name][0]
+        if host not in busy and len(chosen)+len(active) < SLOTS:
+            chosen.append(name)
+            busy.add(host)
+            pending[name].skipped = 0
+        else:
+            pending[name].skipped += 1
+    return chosen
+
+
+def dispatch(db, run, start, end):
+    while live(db):
+        time.sleep(5)
+    pending = backlogs(db, run)
+    running = {}
+    with ThreadPoolExecutor(SLOTS) as pool:
+        while pending or running:
+            now = datetime.now(KST)
+            paused = live(db)
+            if not paused:
+                names = choose(pending, {v[0] for v in running.values()}, now)
+                if names:
+                    print(now.isoformat(), names, flush=True)
+                for name in names:
+                    future = pool.submit(worker, name, run, start, end)
+                    running[future] = (name, time.monotonic())
+            if not running:
+                if paused:
+                    time.sleep(5)
+                else:
+                    due = min(b.due for b in pending.values())
+                    print(now.isoformat(), "waiting until", due, flush=True)
+                    time.sleep(min(30, max(.1, (due-now).total_seconds())))
+                continue
+            finished, _ = wait(running, timeout=1, return_when=FIRST_COMPLETED)
+            if not finished:
+                continue
+            results = {}
+            for future in finished:
+                name, began = running.pop(future)
+                try:
+                    units = future.result() or 0
+                except Exception:
+                    traceback.print_exc()
+                    units = -1
+                results[name] = (units, time.monotonic()-began)
+            # Give the foreground path priority over potentially large queue scans.
+            while live(db):
+                time.sleep(5)
+            refreshed = backlogs(db, run, list(results))
+            for name, (units, elapsed) in results.items():
+                old = pending.pop(name)
+                if name not in refreshed:
+                    continue
+                item = refreshed[name]
+                item.seconds_per_job = old.seconds_per_job
+                if units > 0:
+                    item.seconds_per_job = .5 * (old.seconds_per_job + elapsed/units)
+                elif units < 0:
+                    item.due = max(item.due, datetime.now(KST)+timedelta(seconds=10))
+                pending[name] = item
 
 
 def work(db,run):
@@ -451,43 +586,9 @@ def work(db,run):
         (SELECT count(*) FROM news.crawl_progress WHERE run_id=%s AND status='pending')
         FROM news.history_queue WHERE run_id=%s""", (run, run)).fetchone()
     telemetry.checkpoint(run, saved, waiting, lists)
-    turns = {n: 0 for n in FEEDS}
-    for (name,) in db.execute("""SELECT DISTINCT publisher FROM news.crawl_progress
-            WHERE run_id=%s AND (page>1 OR attempts>0)""",(run,)):
-        turns[name]=1
-    with ThreadPoolExecutor(12) as pool:
-        while True:
-            if live(db):
-                time.sleep(5)
-                continue
-            pending=db.execute("""SELECT publisher,min(due) FROM (
-                SELECT publisher,min(next_try) due FROM news.crawl_progress
-                WHERE run_id=%s AND status='pending' GROUP BY publisher UNION ALL
-                SELECT publisher,min(next_try) due FROM news.history_queue
-                WHERE run_id=%s AND status='pending' GROUP BY publisher
-                ) a GROUP BY publisher ORDER BY min(due),publisher""",(run,run)).fetchall()
-            if not pending:
-                db.execute("UPDATE news.history_runs SET finished_at=now() WHERE id=%s",(run,))
-                print("History queue finished",run,flush=True)
-                return
-            names=[name for name,due in pending if due<=datetime.now(KST)]
-            if not names:
-                print(datetime.now(KST).isoformat(), "waiting until", pending[0][1], flush=True)
-                time.sleep(30)
-                continue
-            names.sort(key=lambda n:(turns[n],n not in DAILY))
-            batch=names[:12]
-            print(datetime.now(KST).isoformat(),batch,flush=True)
-            futures=[pool.submit(worker,n,run,start,end) for n in batch]
-            for future in futures:
-                try:
-                    future.result()
-                except Exception:
-                    traceback.print_exc()
-                    time.sleep(10)
-            for name in batch:
-                turns[name]+=1
-            time.sleep(2)
+    dispatch(db, run, start, end)
+    db.execute("UPDATE news.history_runs SET finished_at=now() WHERE id=%s",(run,))
+    print("History queue finished",run,flush=True)
 
 
 def main():
