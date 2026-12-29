@@ -263,14 +263,17 @@ class Publisher:
         delay = self.rules.crawl_delay(AGENT) if self.rules else None
         spacing = max(0.8, float(delay or 0))
         self.next_request = time.monotonic() + spacing
+        started = time.monotonic()
         try:
             response = self.session.get(url, timeout=(5, 12), allow_redirects=False,
                                         headers=dict(validators) if validators else None)
-        except requests.RequestException:
-            telemetry.record(self.monitor_source, 0, spacing)
+        except requests.RequestException as exc:
+            telemetry.record(self.monitor_source, 0, spacing, elapsed=time.monotonic()-started,
+                             timeout=isinstance(exc, requests.Timeout))
             raise
+        elapsed = time.monotonic()-started
         if response.is_redirect and redirects and self.rules:
-            telemetry.record(self.monitor_source, response.status_code, spacing)
+            telemetry.record(self.monitor_source, response.status_code, spacing, elapsed=elapsed)
             return self.get(urljoin(url, response.headers["Location"]), redirects - 1)
         if response.status_code in (403, 429, 503):
             self.stopped = True
@@ -281,7 +284,7 @@ class Publisher:
             except (ValueError, TypeError, OverflowError):
                 self.retry_after = 0
         telemetry.record(self.monitor_source, response.status_code, spacing,
-                         self.retry_after if self.stopped else 0)
+                         self.retry_after if self.stopped else 0, elapsed=elapsed)
         if response.status_code == 304 and validators:
             return None
         if response.status_code != 200:

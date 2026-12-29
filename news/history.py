@@ -245,7 +245,10 @@ def retry(db, table, where, params, error, stopped, *, fn_url=None):
                 if published < datetime.now(KST).date() - timedelta(days=1):
                     retries = 0
     delay = 7200 if missing else (1800 if stopped else 300)
-    db.execute(f"""UPDATE news.{table} SET attempts=attempts+1,
+    if table == "history_queue":
+        where += " AND status='pending'"
+    measured = "processed_at=clock_timestamp()," if table == "history_queue" else ""
+    db.execute(f"""UPDATE news.{table} SET {measured} attempts=attempts+1,
         status=CASE WHEN attempts>=%s THEN 'failed' ELSE 'pending' END,
         error=%s,next_try=now()+make_interval(secs=>%s) WHERE {where}""",
         (retries,reason,delay,*params))
@@ -324,8 +327,8 @@ def article(db,site,name,run,start,end,row):
     status="existing"
     try:
         if not exists and name == lifetag.FN and lifetag.matches(db, title, stamp, hint):
-            db.execute("""UPDATE news.history_queue SET status='excluded',error=NULL
-                WHERE run_id=%s AND url=%s""", (run,url))
+            db.execute("""UPDATE news.history_queue SET processed_at=clock_timestamp(),status='excluded',error=NULL
+                WHERE run_id=%s AND url=%s AND status='pending'""", (run,url))
             return
         if not exists:
             data=site.get(url)
@@ -356,10 +359,10 @@ def article(db,site,name,run,start,end,row):
                      None if section==LEGACY_GROUP else section,category_for(section),url))
                 if not result.rowcount:
                     status="existing"
-            db.execute("""UPDATE news.history_queue SET status=%s,stamp=%s,error=NULL
-                WHERE run_id=%s AND url=%s""",(status,stamp,run,url))
+            db.execute("""UPDATE news.history_queue SET processed_at=clock_timestamp(),status=%s,stamp=%s,error=NULL
+                WHERE run_id=%s AND url=%s AND status='pending'""",(status,stamp,run,url))
     except PermissionError as exc:
-        db.execute("UPDATE news.history_queue SET status='blocked',error=%s WHERE run_id=%s AND url=%s",
+        db.execute("UPDATE news.history_queue SET processed_at=clock_timestamp(),status='blocked',error=%s WHERE run_id=%s AND url=%s AND status='pending'",
                    (failures.code(exc),run,url))
     except (*ERRORS, TypeError, AttributeError, IndexError) as exc:
         retry(db,"history_queue","run_id=%s AND url=%s",(run,url),exc,site.stopped,fn_url=url if name==lifetag.FN else None)

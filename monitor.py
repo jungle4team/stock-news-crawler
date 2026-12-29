@@ -195,6 +195,42 @@ def optional_status(db, query, rows):
         return {"error": "조회 실패 · DB 권한과 쿼리 실행 시간을 확인하세요."}
 
 
+def queue_metrics(rows, run_id):
+    # next_try is always at or after discovery. It only gives a lower bound
+    # on age for older items that lack first_seen_at.
+    return rows("""
+        WITH items AS (
+            SELECT 'live' AS mode,publisher,first_seen_at,next_try,processed_at,
+                   article_id IS NULL AND next_try IS NOT NULL AS pending,
+                   status='saved' AND reused IS FALSE AS fresh,
+                   reused IS TRUE AS duplicate,published_at
+            FROM news.publisher_queue
+            WHERE (article_id IS NULL AND next_try IS NOT NULL)
+               OR processed_at >= now()-interval '1 hour'
+            UNION ALL
+            SELECT 'history',publisher,first_seen_at,next_try,processed_at,
+                   status='pending',status='saved',status='existing',NULL
+            FROM news.history_queue WHERE run_id=%s
+              AND (status='pending' OR processed_at >= now()-interval '1 hour')
+        )
+        SELECT mode,publisher,count(*) FILTER(WHERE pending) AS waiting,
+            count(*) FILTER(WHERE pending AND first_seen_at IS NULL) AS unknown,
+            floor(extract(epoch FROM now()-min(coalesce(first_seen_at,next_try))
+                FILTER(WHERE pending)))::bigint AS age,
+            count(*) FILTER(WHERE NOT pending) AS completed,
+            count(*) FILTER(WHERE fresh) AS fresh,
+            count(*) FILTER(WHERE duplicate) AS duplicates,
+            count(*) FILTER(WHERE fresh AND first_seen_at IS NOT NULL) AS measured,
+            percentile_disc(0.95) WITHIN GROUP (ORDER BY
+                extract(epoch FROM processed_at-first_seen_at)::float8)
+                FILTER(WHERE fresh AND first_seen_at IS NOT NULL) AS save_p95,
+            percentile_disc(0.95) WITHIN GROUP (ORDER BY
+                extract(epoch FROM first_seen_at-published_at)::float8)
+                FILTER(WHERE fresh AND first_seen_at>=published_at) AS discovery_p95
+        FROM items GROUP BY GROUPING SETS ((mode),(mode,publisher))
+        ORDER BY waiting DESC,completed DESC,mode,publisher""", (run_id,))
+
+
 def snapshot():
     with database() as db, db.transaction(), db.cursor(row_factory=dict_row) as cur:
         def rows(sql, params=None):
@@ -280,13 +316,14 @@ def snapshot():
             SELECT publisher,count(*) AS n,min(id) AS first_id,max(id) AS last_id
             FROM sample GROUP BY publisher,fingerprint HAVING count(DISTINCT title)>1
             ORDER BY n DESC,last_id DESC""")
+        queues = optional_status(db, lambda query: queue_metrics(query, args[0]), rows)
         dart = optional_status(db, disclosure_status, rows)
         macro = optional_status(db, macro_status, rows)
         macro["active"] = 4 in locks
     alerts = collection_health(now, dart, macro)
     if run and not run["finished_at"]:
         alerts.extend(rules_alerts(now))
-    return dict(ts=now,dart=dart,macro=macro,alerts=alerts,run=run,live_lock=2 in locks,history_lock=3 in locks,
+    return dict(ts=now,queues=queues,dart=dart,macro=macro,alerts=alerts,run=run,live_lock=2 in locks,history_lock=3 in locks,
                 live_age=log_age("body.log"),history_age=log_age("history.log","history-continuation.log"),
                 articles=articles,series=series,errors=errors,live=live,history=history,lists=lists,flags=suspicious,
                 checkpoints=checkpoints,daily=daily,duplicates=duplicates,metrics=metrics(args[0]))

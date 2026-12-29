@@ -53,6 +53,20 @@ progress{width:100%;height:14px;accent-color:#087e70;margin:14px 0}
 <section><div class="row"><h2>시간대별 저장량</h2><nav><select id="graphMode" aria-label="저장량 경로"><option value="both">전체 경로</option><option value="rt">실시간만</option><option value="bf">과거만</option></select><small><i class="rt"></i>실시간　<i class="bf"></i>과거</small><button data-range="1">1시간</button><button data-range="6">6시간</button><button data-range="24">24시간</button></nav></div>
 <div id="tip"></div><div id="bars"></div><div id="axis"></div></section>
 <div class="pair"><article id="live"></article><article id="hist"></article></div>
+<section>
+ <div class="row"><h2>대기 시간과 처리량</h2><small>대기는 현재 기준 · 처리 결과는 계측 시작 후 최대 1시간</small></div>
+ <div id="queueSummary"></div>
+ <small>최장 대기는 최초 등록부터 계산합니다. 등록 시각이 없는 URL은 다음 시도 예정 시각으로 확인할 수 있는 최소 시간만 반영합니다.</small>
+ <details><summary>매체별 대기와 처리 결과</summary><div id="queueDetails"></div></details>
+ <p class="muted">처리 완료는 제외·보류·최종 실패를 포함합니다. 중복률은 신규 본문 저장과 기존 본문 재사용을 합한 건수 중 재사용 비율입니다. 지연은 등록 시각이 있는 신규 저장만 집계하며 발행 → 등록은 실시간만 측정합니다.</p>
+</section>
+<section>
+ <div class="row"><h2>언론사 HTTP 응답 시간</h2><select id="timingMode" aria-label="요청 지연 수집 경로"><option value="both">전체 경로</option><option value="live">실시간</option><option value="history">과거</option></select></div>
+ <small>최근 60개 분 구간 · 느린 p95 순 · 응답 본문 수신 또는 오류까지 걸린 시간입니다. 요청 전 대기 시간은 제외합니다.</small>
+ <div id="timings"></div>
+ <small>p95가 800ms라면 요청의 95% 이상이 800ms 안에 끝났다는 뜻입니다. 표본이 적으면 한 번의 지연에도 크게 달라집니다.</small>
+</section>
+
 <div class="pair">
 <article><h2>API 호출 제한 관리</h2><small>언론사 HTTP · 현재 분 포함 60개 분 구간</small>
 <div id="limits"></div><small>요청 간격은 최소 0.8초 또는 매체 지정값 중 큰 값입니다. 만료 시각은 서버가 요청한 대기 기한이며, 실제 재개 시각은 다를 수 있습니다.</small>
@@ -153,6 +167,44 @@ function reportRate(rows){
  }
  return {total:success+failed,success,rate:success+failed?(100*success/(success+failed)).toFixed(1)+'%':'—'}
 }
+const modeLabel=mode=>mode==='live'?'실시간':'과거'
+function duration(s){
+ if(s==null)return '—'
+ if(s<0)return '미상'
+ if(s<60)return s.toFixed(1)+'초'
+ if(s<3600)return Math.floor(s/60)+'분 '+Math.floor(s%60)+'초'
+ return Math.floor(s/3600)+'시간 '+Math.floor(s%3600/60)+'분'
+}
+function queueView(){
+ const q=data.queues
+ if(!Array.isArray(q)){
+  $('queueSummary').textContent='계측 정보 없음 · 큐 스키마와 DB를 확인하세요.'
+  $('queueDetails').replaceChildren()
+  return
+ }
+ function table(rows,detail){
+  if(!rows.length)return '<p class="muted">대기 및 최근 처리 기록 없음</p>'
+  return grid(['경로','대기','최장 대기','등록 미기록','처리 완료','신규 저장','재사용','중복률','발행 → 등록 p95','등록 → 저장 p95','저장 지연 표본'],rows.map(r=>{
+   const total=r.duplicates+r.fresh
+   const wait=!r.waiting?'—':r.unknown&&r.age<=0?'미상':duration(r.age)+(r.unknown?' 이상':'')
+   return [(detail?r.publisher+' · ':'')+modeLabel(r.mode),num(r.waiting),wait,num(r.unknown),
+    num(r.completed),num(r.fresh),num(r.duplicates),total?(100*r.duplicates/total).toFixed(1)+'%':'—',
+    duration(r.discovery_p95),duration(r.save_p95),num(r.measured)]
+  }))
+ }
+ $('queueSummary').innerHTML=table(q.filter(r=>!r.publisher),false)
+ $('queueDetails').innerHTML=table(q.filter(r=>r.publisher),true)
+}
+function timingView(){
+ if(!data)return
+ const mode=$('timingMode').value
+ const rows=(data.metrics.latency||[]).filter(r=>mode==='both'||r.mode===mode)
+ $('timings').innerHTML=rows.length?grid(['언론사','경로','요청 수','p50 (ms)','p95 (ms)','p99 (ms)','시간 초과','시간 초과율'],
+  rows.map(r=>[r.publisher,modeLabel(r.mode),num(r.n),num(r.p50),num(r.p95),num(r.p99),num(r.timeouts),(100*r.timeouts/r.n).toFixed(2)+'%'])):
+  '<p class="muted">'+(data.metrics.available?'최근 지연 표본 없음':'계측 DB 조회 불가')+'</p>'
+}
+$('timingMode').onchange=timingView
+
 function ops(){
  const m=data.metrics, calls=m.calls, now=Date.parse(data.ts)/1000
  const live=reportRate(data.live),back=reportRate(data.history)
@@ -327,7 +379,7 @@ function render(){
  $('metrics').innerHTML=stat('전체 저장 기사',sum(a,'n'),new Set(a.map(x=>x.publisher)).size+'개 매체 · 기존 자료 포함')+card('실시간 · 1시간','REALTIME')+card('과거 · 1시간','BACKFILL')+stat('카테고리 누락',sum(a,'uncategorized'),'전체 저장 기사 기준')
  $('newsCount').textContent=num(sum(a,'n'))+'건'
  collectors();checkHealth()
- graph();panel(false);panel(true);outlets();ops()
+ graph();panel(false);panel(true);outlets();ops();queueView();timingView()
  $('quality').innerHTML=data.flags.map(r=>'<div class="row detail"><b>'+esc(r.publisher)+' · '+r.n+'건</b><span>표본 ID '+r.first_id+' / '+r.last_id+'</span></div>').join('')||'반복 후보 없음'
 }
 async function load(){

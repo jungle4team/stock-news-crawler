@@ -10,6 +10,13 @@ class MonitorTests(unittest.TestCase):
     def tearDown(self):
         monitor.CACHE.clear()
 
+    def test_latency_nearest_rank(self):
+        from news.telemetry import latency_summary
+        report = latency_summary([('A','live',i,i==100) for i in range(1,101)]
+                                 + [('A','history',400,False)])
+        self.assertEqual(report[0]['mode'], 'history')
+        self.assertEqual([report[1][key] for key in ('p50','p95','p99','timeouts')], [50,95,99,1])
+
     def test_report_cache(self):
         monitor.CACHE.clear()
         with patch.object(monitor, 'snapshot', return_value={"articles": []}) as query:
@@ -28,13 +35,14 @@ class MonitorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.object(t, "DB", Path(root)/"metrics.db"), patch.object(t, "_local", threading.local()):
             self.assertFalse(t.metrics(7)["available"])
             with patch.object(t.time, "time", return_value=100000):
-                t.record(("매체", "live"), 429, 1.5, 3600)
+                t.record(("매체", "live"), 429, 1.5, 3600, elapsed=0.321)
                 t.record(("매체", "live"), 200, 1.5)
                 t.record(("매체", "live"), -1)
                 t.checkpoint(7, 14, 22, 3)
                 snapshot = t.metrics(7)
                 self.assertEqual(snapshot["starts"][0]["saved"], 14)
                 self.assertEqual(t.metrics(8)["starts"], [])
+                self.assertEqual(snapshot["latency"][0]["p95"], 321)
                 r = snapshot["calls"][0]
                 self.assertEqual((r["calls"],r["limited"],r["reused"],r["retry_until"]), (2,1,1,103600))
             with patch.object(t.time, "time", return_value=103600):
@@ -85,6 +93,11 @@ ERROR WTI_SPOT failed, will retry from the last saved date
             self.assertIn('매일경제',page.inner_text('#outlets'))
             page.wait_for_selector('#gapStats b')
             self.assertIn('429', page.inner_text('#limits'))
+            self.assertIn('최장 대기', page.inner_text('#queueSummary'))
+            self.assertIn('중복률', page.inner_text('#queueSummary'))
+            page.select_option('#timingMode','history')
+            self.assertTrue(page.inner_text('#timings'))
+            self.assertNotIn('실시간',page.inner_text('#timings'))
             self.assertIn('기존 기사', page.inner_text('#dupes'))
             self.assertIn('실시간 누적',page.inner_text('#success'))
             page.select_option('#gapPeriod','month')

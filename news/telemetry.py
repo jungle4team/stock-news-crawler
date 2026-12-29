@@ -18,6 +18,9 @@ def _connection():
             CREATE TABLE IF NOT EXISTS counters(
                 minute INT, publisher TEXT, mode TEXT, code INT, n INT, delay REAL,
                 retry_until REAL, last REAL, PRIMARY KEY(minute,publisher,mode,code));
+            CREATE TABLE IF NOT EXISTS timings(
+                minute INTEGER, publisher TEXT, mode TEXT, ms INTEGER, timeout INTEGER);
+            CREATE INDEX IF NOT EXISTS timings_minute ON timings(minute);
             CREATE TABLE IF NOT EXISTS starts(
                 run INT, ts REAL, saved INT, waiting INT, lists INT);
         """)
@@ -25,7 +28,7 @@ def _connection():
     return _local.conn
 
 
-def record(source, code, delay=0, retry=0):
+def record(source, code, delay=0, retry=0, *, elapsed=None, timeout=False):
     if not source:
         return
     try:
@@ -34,7 +37,11 @@ def record(source, code, delay=0, retry=0):
         conn = _connection()
         if getattr(_local, "day", None) != minute // 1440:
             conn.execute("DELETE FROM counters WHERE minute < ?", (minute-2880,))
+            conn.execute("DELETE FROM timings WHERE minute < ?", (minute-2880,))
             _local.day = minute // 1440
+        if elapsed is not None:
+            conn.execute("INSERT INTO timings VALUES(?,?,?,?,?)",
+                         (minute, *source, round(elapsed*1000), int(timeout)))
         conn.execute("""INSERT INTO counters VALUES(?,?,?,?,1,?,?,?)
             ON CONFLICT(minute,publisher,mode,code) DO UPDATE SET n=n+1,
             delay=excluded.delay,retry_until=max(retry_until,excluded.retry_until),last=excluded.last""",
@@ -51,8 +58,25 @@ def checkpoint(run, saved, waiting, lists):
         logging.warning("Monitor checkpoint skipped", exc_info=True)
 
 
+def latency_summary(samples):
+    """Nearest rank percentiles, grouped by publisher and collection path."""
+    from collections import defaultdict
+    from math import ceil
+    buckets = defaultdict(list)
+    for publisher, mode, ms, timeout in samples:
+        buckets[publisher, mode].append((ms, timeout))
+    result = []
+    for (publisher, mode), values in buckets.items():
+        values.sort()
+        n = len(values)
+        result.append(dict(publisher=publisher, mode=mode, n=n,
+                           timeouts=sum(v[1] for v in values),
+                           **{f"p{p}": values[ceil(n*p/100)-1][0] for p in (50, 95, 99)}))
+    return sorted(result, key=lambda r: (-r["p95"], r["publisher"]))
+
+
 def metrics(run):
-    result = {"available": False, "calls": [], "starts": []}
+    result = {"available": False, "calls": [], "starts": [], "latency": []}
     if not DB.exists():
         return result
     try:
@@ -74,6 +98,10 @@ def metrics(run):
             """, (minute-59, minute))]
             result["starts"] = [dict(r) for r in db.execute(
                 "SELECT * FROM starts WHERE run=? ORDER BY ts DESC LIMIT 5", (run,))]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timings'").fetchone():
+                result["latency"] = latency_summary(db.execute("""
+                    SELECT publisher,mode,ms,timeout FROM timings
+                    WHERE minute BETWEEN ? AND ?""", (minute-59, minute)))
             result["available"] = True
     except sqlite3.Error:
         pass
