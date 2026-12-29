@@ -68,7 +68,7 @@ stock-news-crawler/
 
 ## 설치와 실행
 
-Python 3.11 이상과 PostgreSQL을 사용한다. 기본 접속 주소는 `postgresql://localhost:5432/stock`이다. 다른 DB를 쓸 경우 실행 환경에 `NEWS_DATABASE_URL`을 설정한다. DB 자체는 먼저 생성해야 한다. 공시와 거시경제 지표는 초기 적재 시 필요한 스키마를 직접 생성한다.
+Python 3.11 이상과 PostgreSQL을 사용한다. 기본 접속 주소는 `postgresql://localhost:5432/stock`이다. 다른 DB를 쓸 경우 실행 환경에 `NEWS_DATABASE_URL`을 설정한다. DB 자체는 먼저 생성해야 한다. 공시 ZIP 수집 전에도 루트의 `schema.sql`을 먼저 적용한다. 거시경제 지표는 초기 적재 시 필요한 스키마를 직접 생성한다.
 
 ```sh
 python3 -m venv .venv
@@ -89,6 +89,10 @@ psql -X -1 -v ON_ERROR_STOP=1 "${NEWS_DATABASE_URL:-postgresql://localhost:5432/
 - `--bodies-only --publisher 뉴스1`로 한 언론사만 다시 처리할 수 있다.
 - 기본 실행과 `--pending-only`는 언론사 목록을 조회하고 본문 대기열을 처리한다.
 - `.venv/bin/python -m unittest -v`로 네트워크 없이 검증 규칙을 테스트한다.
+
+## 원문 버전과 Kafka 발행
+
+[설치 순서, 합성 문서 재현, 초기 백필과 장애 복구](docs/outbox.md)를 참고한다. 수집기는 PostgreSQL에 원문과 발행 요청을 함께 저장한다. 별도 발행기를 실행해야 Kafka로 전달된다.
 
 ## 실시간 수집 옵션
 
