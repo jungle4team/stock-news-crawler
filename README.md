@@ -68,7 +68,7 @@ stock-news-crawler/
 
 ## 설치와 실행
 
-Python 3.11 이상과 PostgreSQL을 사용한다. 기본 접속 주소는 `postgresql://localhost:5432/stock`이다. 다른 DB를 쓸 경우 실행 환경에 `NEWS_DATABASE_URL`을 설정한다. DB 자체는 먼저 생성해야 한다. 공시와 거시경제 지표는 초기 적재 시 필요한 스키마를 직접 생성한다.
+Python 3.11 이상과 PostgreSQL을 사용한다. 기본 접속 주소는 `postgresql://localhost:5432/stock`이다. 다른 DB를 쓸 경우 실행 환경에 `NEWS_DATABASE_URL`을 설정한다. DB 자체는 먼저 생성해야 한다. 공시 ZIP 수집 전에도 루트의 `schema.sql`을 먼저 적용한다. 거시경제 지표는 초기 적재 시 필요한 스키마를 직접 생성한다.
 
 ```sh
 python3 -m venv .venv
@@ -339,6 +339,8 @@ WHERE source = 'DART' AND receipt_date >= DATE '2025-12-28'
 ```
 
 ## OpenDART 공시 원문 ZIP
+
+[공시 버전 저장과 ZIP 복구 절차](docs/dart-outbox.md)를 먼저 확인한다.
 
 목록 적재 후 동일한 종료 경계를 지정한다. 한 번에 처리할 접수번호 수는 기본 20,000개다. API 키의 다른 요청과 재시도도 호출량에 포함되며 실제 제한은 계정마다 다를 수 있다.
 
