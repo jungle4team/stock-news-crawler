@@ -1,5 +1,6 @@
 """Finite, restartable history import. The realtime queue is never consumed here."""
 import argparse
+from news import telemetry
 import gzip
 import html
 import json
@@ -354,6 +355,7 @@ def live(db):
 
 def worker(name, run, start, end):
     site=Publisher(FEEDS[name][0])
+    site.monitor_source = (name, "history")
     try:
         with database() as db:
             if live(db):
@@ -394,6 +396,11 @@ def worker(name, run, start, end):
 def work(db,run):
     start,end=db.execute("SELECT starts_at,ends_at FROM news.history_runs WHERE id=%s",(run,)).fetchone()
     print("History",run,start,end,flush=True)
+    saved, waiting, lists = db.execute("""
+        SELECT count(*) FILTER(WHERE status='saved'),count(*) FILTER(WHERE status='pending'),
+        (SELECT count(*) FROM news.crawl_progress WHERE run_id=%s AND status='pending')
+        FROM news.history_queue WHERE run_id=%s""", (run, run)).fetchone()
+    telemetry.checkpoint(run, saved, waiting, lists)
     turns = {n: 0 for n in FEEDS}
     for (name,) in db.execute("""SELECT DISTINCT publisher FROM news.crawl_progress
             WHERE run_id=%s AND (page>1 OR attempts>0)""",(run,)):

@@ -161,7 +161,7 @@ class WatchTests(unittest.TestCase):
         db = MagicMock()
         connect = MagicMock()
         connect.return_value.__enter__.return_value = db
-        with patch("news.direct.feed_entries") as parse, patch("builtins.print"):
+        with patch("news.direct.feed_entries") as parse, patch("news.telemetry.record"), patch("builtins.print"):
             direct.process_outlet(connect, "한국경제", live_site=self.site)
         parse.assert_not_called()
         self.assertIn("FROM news.publisher_queue", db.execute.call_args.args[0])

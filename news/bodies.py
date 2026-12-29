@@ -1,5 +1,6 @@
 """Match news listings to the publishers' own news sitemaps and article pages."""
 import html
+from news import telemetry
 from email.utils import parsedate_to_datetime
 from news.sources import edaily
 from news.sources.press_search import SEARCH, lookup
@@ -240,6 +241,7 @@ def check_text(text, summary, *, direct=False):
 class Publisher:
     def __init__(self, host):
         self.origin = "https://" + host
+        self.monitor_source = None
         self.session = requests.Session()
         self.session.headers["User-Agent"] = AGENT
         self.next_request = 0
@@ -259,10 +261,16 @@ class Publisher:
             raise PermissionError
         time.sleep(max(0, self.next_request - time.monotonic()))
         delay = self.rules.crawl_delay(AGENT) if self.rules else None
-        self.next_request = time.monotonic() + max(0.8, float(delay or 0))
-        response = self.session.get(url, timeout=(5, 12), allow_redirects=False,
-                                    headers=dict(validators) if validators else None)
+        spacing = max(0.8, float(delay or 0))
+        self.next_request = time.monotonic() + spacing
+        try:
+            response = self.session.get(url, timeout=(5, 12), allow_redirects=False,
+                                        headers=dict(validators) if validators else None)
+        except requests.RequestException:
+            telemetry.record(self.monitor_source, 0, spacing)
+            raise
         if response.is_redirect and redirects and self.rules:
+            telemetry.record(self.monitor_source, response.status_code, spacing)
             return self.get(urljoin(url, response.headers["Location"]), redirects - 1)
         if response.status_code in (403, 429, 503):
             self.stopped = True
@@ -272,6 +280,8 @@ class Publisher:
                     parsedate_to_datetime(retry).timestamp() - time.time())
             except (ValueError, TypeError, OverflowError):
                 self.retry_after = 0
+        telemetry.record(self.monitor_source, response.status_code, spacing,
+                         self.retry_after if self.stopped else 0)
         if response.status_code == 304 and validators:
             return None
         if response.status_code != 200:

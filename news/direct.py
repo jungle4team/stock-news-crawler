@@ -12,6 +12,7 @@ from lxml.html import fromstring
 from psycopg.types.json import Jsonb
 
 from news import render
+from news import telemetry
 from news.classification.categories import category_for, LEGACY_GROUP
 from news.sources.dated import DATED, dated_entries
 from news.sources.archive import SECTIONS, headlines
@@ -194,6 +195,8 @@ def store_article(db, name, url, title, stamp, body, section, *, rendered=False)
                 (section, category_for(section), article_id))
         db.execute("""UPDATE news.publisher_queue SET article_id=%s,status='saved',
             attempts=attempts+1,next_try=NULL WHERE url=%s""", (article_id,url))
+    if ids:
+        telemetry.record((name, "live"), -1)
 
 
 def recover_section(name, url, title, content, data):
@@ -264,6 +267,7 @@ def retry_empty(db, site, pending, counts):
 
 def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
     site = live_site or Publisher(FEEDS[name][0])
+    site.monitor_source = (name, "live")
     counts = Counter()
     try:
         with connect() as db:
