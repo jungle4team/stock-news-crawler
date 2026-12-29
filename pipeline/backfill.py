@@ -1,4 +1,4 @@
-"""Reconcile a consistent crawler snapshot against a AI worker completion export."""
+"""Reconcile a consistent crawler snapshot against an AI worker completion export."""
 
 import argparse
 import csv
