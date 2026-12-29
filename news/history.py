@@ -229,8 +229,8 @@ def page_rows(site, name, kind, pattern, day, page, end):
             if not (name=="조선비즈" and re.match(r"https://biz[.]chosun[.]com/(en|jp|cn)/",url))],None
 
 
-def retry(db, table, where, params, error, stopped, *, rules=False, fn_url=None):
-    reason = ("rules:" if rules else "") + failures.code(error)
+def retry(db, table, where, params, error, stopped, *, fn_url=None):
+    reason = failures.code(error)
     missing = fn_url and reason == "HTTP 404"
     retries = 2
     if missing:
@@ -372,6 +372,38 @@ def live(db):
         AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))""").fetchone()[0]
 
 
+# work() submits at most one worker per publisher in each batch.
+_RULES = {}
+_RULE_FAILURES = {}
+
+
+def history_rules(db, site, name, run):
+    cached = _RULES.get(site.origin)
+    if cached and time.monotonic() < cached[0]:
+        site.rules = cached[1]
+        return True
+    try:
+        site.load_rules()
+    except ERRORS as exc:
+        failures_so_far = min(_RULE_FAILURES.get(name, 0) + 1, 5)
+        _RULE_FAILURES[name] = failures_so_far
+        transient = failures.code(exc) in ("timeout", "network")
+        delay = max(60 * 2 ** (failures_so_far - 1) if transient else 1800,
+                    int(site.retry_after) + 1)
+        # Persist the cooldown across restarts. No URL or list was attempted.
+        with db.transaction():
+            for table in ("crawl_progress", "history_queue"):
+                db.execute(f"""UPDATE news.{table} SET next_try=now()+make_interval(secs=>%s)
+                    WHERE run_id=%s AND publisher=%s AND status='pending'
+                    AND next_try < now()+make_interval(secs=>%s)""", (delay, run, name, delay))
+        print(datetime.now(KST).isoformat(), name, "rules", type(exc).__name__,
+              failures.code(exc), "retry in", delay, flush=True)
+        return False
+    _RULE_FAILURES.pop(name, None)
+    _RULES[site.origin] = (time.monotonic() + 600, site.rules)
+    return True
+
+
 def worker(name, run, start, end):
     site=Publisher(FEEDS[name][0])
     site.monitor_source = (name, "history")
@@ -379,13 +411,7 @@ def worker(name, run, start, end):
         with database() as db:
             if live(db):
                 return
-            try:
-                site.load_rules()
-            except ERRORS as exc:
-                print(name,"rules",repr(exc)[:100],flush=True)
-                for table in ("crawl_progress","history_queue"):
-                    retry(db,table,"run_id=%s AND publisher=%s AND status='pending' AND next_try<=now()",
-                          (run,name),exc,True,rules=True)
+            if not history_rules(db, site, name, run):
                 return
             # Bound the discovery lead for large monthly or daily sitemaps.
             full=db.execute("""SELECT EXISTS(SELECT 1 FROM news.history_queue
@@ -443,6 +469,7 @@ def work(db,run):
                 return
             names=[name for name,due in pending if due<=datetime.now(KST)]
             if not names:
+                print(datetime.now(KST).isoformat(), "waiting until", pending[0][1], flush=True)
                 time.sleep(30)
                 continue
             names.sort(key=lambda n:(turns[n],n not in DAILY))
