@@ -115,6 +115,9 @@ ERROR WTI_SPOT failed, will retry from the last saved date
             page.locator('#outlets').get_by_text('HTTP 429 호출 제한 · 재시도 2',exact=False).wait_for(timeout=5000)
             self.assertIn('중단 확인 필요',page.inner_text('#hist'))
             self.assertIn('로그 확인 필요',page.inner_text('#live'))
+            self.assertIn('과거 뉴스 수집 중단', page.inner_text('#alerts'))
+            self.assertIn('시각 산출 대기', page.inner_text('#hist'))
+            self.assertIn('예상 완료', page.inner_text('#dart'))
             self.assertIn('HTTP 404 페이지 없음 · 최종 7', page.inner_text('#outlets'))
             self.assertIn('HTTP 429 호출 제한 · 재시도 2', page.inner_text('#outlets'))
             self.assertIn('HTTP 404',page.inner_text('#hist .causes'))
@@ -125,3 +128,34 @@ ERROR WTI_SPOT failed, will retry from the last saved date
             self.assertEqual(page.locator('#metrics strong').count(),4)
             self.assertEqual(errors,[])
             browser.close()
+
+
+class HealthTests(unittest.TestCase):
+    def test_schedule_grace_and_interruption(self):
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+        now = datetime(2026, 12, 29, 13, 25, tzinfo=ZoneInfo('Asia/Seoul'))
+        dart = dict(through=now.date()-timedelta(days=1), gaps=0, saved=1,
+                    missing=0, total=2, active=False, checked=now)
+        run = dict(start='2026-12-29T09:00:01', finished=True,
+                   results=dict.fromkeys(monitor.CODES, 0))
+        macro = dict(run=run, active=False)
+        self.assertEqual(monitor.collection_health(now, dart, macro), [])
+        self.assertIn('거시경제지표 예약 실행 지연',
+                      monitor.collection_health(now+timedelta(minutes=6), dart, macro))
+        dart.update(active=True, checked=now-timedelta(minutes=16), gaps=1)
+        run['finished'] = False
+        self.assertEqual(len(monitor.collection_health(now, dart, macro)), 3)
+
+    def test_rules_alert_expires(self):
+        import tempfile
+        from pathlib import Path
+        from datetime import datetime, timedelta
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "data" / "history.log"
+            log.parent.mkdir()
+            now = datetime.fromisoformat("2026-12-29T09:01:00+09:00")
+            log.write_text("2026-12-29T09:00:00+09:00 매체 rules ReadTimeout timeout retry in 120\n")
+            self.assertEqual(monitor.rules_alerts(now, Path(root)),
+                             ["매체 수집 규칙 조회 · 응답 시간 초과 · 09:02 이후 재시도"])
+            self.assertEqual(monitor.rules_alerts(now+timedelta(minutes=1), Path(root)), [])

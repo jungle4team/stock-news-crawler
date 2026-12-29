@@ -1,17 +1,19 @@
 """Local, read-only crawler dashboard. Run with .venv/bin/python monitor.py."""
 import json
 import logging
-import time
 import re
-import psycopg
-from macro.incremental import CODES
-from macro.schedule import LOG
-from datetime import date
+import time
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 
+import psycopg
 from psycopg.rows import dict_row
+
+from disclosure.daily import DOCUMENT_LIMIT
+from macro.incremental import CODES
+from macro.schedule import HOURS, LOG
 from news.database import database
 from news.failures import label
 from news.telemetry import metrics
@@ -54,13 +56,80 @@ def macro_run(path):
                 finished=bool(re.search(r"INFO Finished inserted=\d+ failed=\d+", latest)))
 
 
+def rules_alerts(now, root=ROOT):
+    """Count one cooldown per publisher, even when thousands of URLs are waiting."""
+    until = {}
+    for name in ("history.log", "history-continuation.log"):
+        try:
+            with (root / "data" / name).open("rb") as log:
+                log.seek(max(0, log.seek(0, 2) - 65536))
+                lines = log.read().decode(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if " retry in " not in line:
+                continue
+            match = re.fullmatch(r"(\S+) ([\w.-]+) rules \w+ ([\w ]+) retry in (\d+)", line)
+            if not match:
+                continue
+            ts, publisher, reason, seconds = match.groups()
+            try:
+                expiry = datetime.fromisoformat(ts) + timedelta(seconds=int(seconds))
+                if expiry > now:
+                    until[publisher] = (expiry, label(reason, "pending"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+    return [f"{name} 수집 규칙 조회 · {reason} · {expiry:%H:%M} 이후 재시도"
+            for name, (expiry, reason) in sorted(until.items())]
+
+
+def collection_health(now, dart, macro):
+    """Allow half an hour after the scheduled start for late login or wake."""
+    warnings = []
+    if dart.get("error"):
+        warnings.append("공시 조회 실패")
+    else:
+        due = now.date() if (now.hour, now.minute) >= (1, 40) else now.date() - timedelta(days=1)
+        if not dart["through"] or dart["through"] < due - timedelta(days=1) or dart["gaps"]:
+            warnings.append("공시 목록 수집 지연 또는 날짜 누락")
+        if "saved" not in dart:
+            warnings.append("공시 원문 기록 없음")
+        else:
+            remaining = dart["total"] - dart["saved"] - dart["missing"]
+            checked = dart["checked"]
+            if remaining and dart["active"] and (not checked or now-checked > timedelta(minutes=15)):
+                warnings.append("공시 원문 처리 15분 이상 정체")
+            elif remaining and not dart["active"] and (not checked or checked.date() < due):
+                warnings.append("공시 원문 예약 실행 확인 필요")
+            elif remaining and dart.get("stopped") and not dart["active"]:
+                warnings.append("공시 원문 작업 중단 · 실행 로그 확인 필요")
+    run = macro.get("run")
+    if macro.get("error"):
+        warnings.append("거시경제지표 조회 실패")
+    elif not run:
+        warnings.append("거시경제지표 예약 로그 없음")
+    else:
+        start = datetime.fromisoformat(run["start"]).replace(tzinfo=now.tzinfo)
+        due = max(now.replace(hour=h, minute=0, second=0, microsecond=0) - timedelta(days=n)
+                  for h in HOURS for n in (0, 1)
+                  if (n or (now.hour, now.minute) >= (h, 30)))
+        if start < due:
+            warnings.append("거시경제지표 예약 실행 지연")
+        elif not run["finished"] and (now-start > timedelta(minutes=30) or
+                                      (not macro["active"] and now-start > timedelta(minutes=2))):
+            warnings.append("거시경제지표 작업 중단 확인 필요")
+        elif run["finished"] and any(run["results"].get(code) is None for code in CODES):
+            warnings.append("거시경제지표 일부 실패 또는 결과 누락")
+    return warnings
+
+
 def disclosure_status(rows):
     counts = rows("""
         SELECT count(*) AS total, min(receipt_date) AS first, max(receipt_date) AS last
         FROM disclosure.filings WHERE source='DART'""")[0]
     counts.update(rows("""
         SELECT count(*) AS days, max(receipt_date)-min(receipt_date)+1-count(*) AS gaps,
-               max(completed_at) AS completed
+               max(receipt_date) AS through, max(completed_at) AS completed
         FROM disclosure.crawl_progress WHERE source='DART'""")[0])
     if rows("SELECT to_regclass('disclosure.documents') AS docs")[0]["docs"] is None:
         return counts
@@ -76,6 +145,22 @@ def disclosure_status(rows):
             AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
             AND objsubid=1 AND (classid::bigint << 32 | objid::bigint)
                 = hashtext('disclosure.documents')::bigint) AS active""")[0]["active"]
+    counts["limit"] = DOCUMENT_LIMIT
+    counts["pace"] = rows("""
+        SELECT avg(n)::int AS pace FROM (
+            SELECT count(*) AS n FROM disclosure.documents
+            WHERE source='DART' AND status IN ('saved','missing')
+              AND checked_at >= current_date-7 AND checked_at < current_date
+            GROUP BY checked_at::date
+        ) batches""")[0]["pace"]
+    try:
+        with (ROOT / "data/dart.log").open("rb") as log:
+            log.seek(max(0, log.seek(0, 2) - 4096))
+            last = log.read().decode(errors="replace").strip().splitlines()
+            counts["stopped"] = bool(last and ("daily:" in last[-1] and
+                not last[-1].endswith(("complete", "no batch due")) or "Error:" in last[-1]))
+    except OSError:
+        counts["stopped"] = False
     counts["latest"] = rows("""
         SELECT receipt_date,corp_name,report_name,coalesce(status,'pending') AS status
         FROM disclosure.filings LEFT JOIN disclosure.documents USING (source,filing_id)
@@ -198,7 +283,10 @@ def snapshot():
         dart = optional_status(db, disclosure_status, rows)
         macro = optional_status(db, macro_status, rows)
         macro["active"] = 4 in locks
-    return dict(ts=now,dart=dart,macro=macro,run=run,live_lock=2 in locks,history_lock=3 in locks,
+    alerts = collection_health(now, dart, macro)
+    if run and not run["finished_at"]:
+        alerts.extend(rules_alerts(now))
+    return dict(ts=now,dart=dart,macro=macro,alerts=alerts,run=run,live_lock=2 in locks,history_lock=3 in locks,
                 live_age=log_age("body.log"),history_age=log_age("history.log","history-continuation.log"),
                 articles=articles,series=series,errors=errors,live=live,history=history,lists=lists,flags=suspicious,
                 checkpoints=checkpoints,daily=daily,duplicates=duplicates,metrics=metrics(args[0]))

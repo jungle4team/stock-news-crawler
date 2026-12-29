@@ -13,7 +13,7 @@ section,.pair,.metrics{margin-top:16px}.pair,.metrics{display:grid;gap:14px;grid
 strong{display:block;font-size:28px;letter-spacing:-.6px;margin-top:3px}article{min-width:0}
 .pill{background:#e1f6ef;color:#006753;border-radius:18px;padding:3px 10px;font-weight:600;font-size:12px}
 .warn,#error{background:#fff0df;color:#924409}.wait{background:#edf2fb;color:#3d587c}
-#error{padding:12px;margin-top:12px;border-radius:8px}
+#alerts,#error{padding:12px;margin-top:12px;border-radius:8px}
 .rt,.bf{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;background:#087e70}.bf{background:#6082dc}
 #bars{display:flex;gap:4px;align-items:end;height:142px;margin-top:15px;background:repeating-linear-gradient(to top,#e7edf3 0 1px,transparent 1px 25%)}
 .bar{flex:1;display:flex;flex-direction:column;justify-content:end;height:100%;cursor:crosshair;min-width:0}
@@ -39,8 +39,9 @@ progress{width:100%;height:14px;accent-color:#087e70;margin:14px 0}
 @media(max-width:650px){#views{display:grid;grid-template-columns:repeat(3,1fr)}#views button{padding:7px 2px;font-size:13px;height:100%}#views span{display:block;margin:0;font-size:11px}}
 </style>
 <main>
-<header><h1><b class="brand">JAY</b> 데이터 수집 모니터</h1><div class="opts"><small id="clock">DB 연결 중…</small><label><input type="checkbox" id="auto" checked style="width:auto"> 30초 갱신</label><button id="reload">새로고침</button></div></header>
+<header><h1><b class="brand">JAY</b> 데이터 수집 모니터</h1><div class="opts"><small id="clock">DB 연결 중…</small><label><input type="checkbox" id="auto" checked style="width:auto"> 30초 갱신</label><button id="notify" title="대시보드를 열고 자동 갱신 중일 때 중단·지연을 알립니다"></button><button id="reload">새로고침</button></div></header>
 <div id="error" role="alert" hidden></div>
+<div id="alerts" role="alert" class="warn" hidden></div>
 <nav id="views" aria-label="수집 대상">
 <button data-view="newsView" aria-pressed="true">뉴스<span id="newsCount"></span></button>
 <button data-view="dart" aria-pressed="false">공시<span id="dartCount"></span></button>
@@ -104,7 +105,7 @@ function panel(hist){
  const info=hist?(r?'실행 #'+r.id+' · '+r.starts_at.slice(0,10)+' ~ '+r.ends_at.slice(0,10):'과거 작업 없음'):'5분 주기 · 언론사별 목록 및 본문 처리'
  const list=k=>sum(d.lists.filter(x=>x.status===k),'n')
  const target=$(hist?'hist':'live'),open=target.querySelector('details')?.open
- target.innerHTML='<div class="row"><h2>'+(hist?'과거 뉴스':'실시간 뉴스')+'</h2><span class="pill '+cls+'">'+status+'</span></div><small>'+info+'</small><div class="stats">'+stat('URL 대기',sum(rows,'pending'))+stat('재시도 대상',sum(rows,'retry'))+stat('최종 오류·차단',sum(rows,'failed'))+'</div><small>로그 '+age(seconds)+' · 즉시 처리 가능 '+num(sum(rows,'pending')-sum(rows,'deferred'))+'건</small><br><small>'+(hist?'목록 대기 '+num(list('pending'))+'개 · 목록 실패 '+num(list('failed'))+'개':'원인 기록 도입 전 오류는 미기록으로 표시')+'</small>'+causes(hist?'history':'live')+'<details '+(open?'open':'')+'><summary>큐 상태별 건수</summary>'+breakdown(rows)+(hist?'<br><b>목록 탐색</b>'+breakdown(d.lists):'')+'</details>'
+ target.innerHTML='<div class="row"><h2>'+(hist?'과거 뉴스':'실시간 뉴스')+'</h2><span class="pill '+cls+'">'+status+'</span></div><small>'+info+'</small><div class="stats">'+stat('URL 대기',sum(rows,'pending'))+stat('재시도 대상',sum(rows,'retry'))+stat('최종 오류·차단',sum(rows,'failed'))+'</div><small>로그 '+age(seconds)+' · 즉시 처리 가능 '+num(sum(rows,'pending')-sum(rows,'deferred'))+'건</small><br><small>'+(hist?'목록 대기 '+num(list('pending'))+'개 · 목록 실패 '+num(list('failed'))+'개<br>'+historyEstimate():'원인 기록 도입 전 오류는 미기록으로 표시')+'</small>'+causes(hist?'history':'live')+'<details '+(open?'open':'')+'><summary>큐 상태별 건수</summary>'+breakdown(rows)+(hist?'<br><b>목록 탐색</b>'+breakdown(d.lists):'')+'</details>'
 }
 function graph(){
  const step=range===1?1:range===6?3:12,n=range*12/step,last=Math.floor(Date.parse(data.ts)/300000/step)
@@ -219,6 +220,52 @@ const indicatorNames={KR_BASE_RATE:'한국 기준금리',US_POLICY_RATE:'미국 
 function heading(title,text,warn=false){
  return '<div class="row"><h2>'+title+'</h2><span class="pill '+(warn?'warn':'wait')+'">'+esc(text)+'</span></div>'
 }
+const kstAt=ms=>new Date(ms+9*3600000).toISOString().slice(0,16).replace('T',' ')
+function historyEstimate(){
+ const waiting=sum(data.history,'pending'), hourly=sum(data.articles.filter(r=>r.mode==='BACKFILL'),'hour')
+ if(!waiting)return '대기 URL 없음'
+ if(!data.history_lock||!hourly)return '예상 완료 시각 산출 대기'
+ return '현재 대기열 예상 완료 '+kstAt(Date.parse(data.ts)+waiting/hourly*3600000)+' KST · 최근 1시간 저장 '+num(hourly)+'건 기준. 추가 발견·제외 URL과 후속 작업은 반영하지 않습니다.'
+}
+function dartEstimate(d,remaining){
+ if(!remaining)return '현재 대기 원문 처리 완료'
+ const rate=Math.min(d.limit,d.pace||d.recent)
+ if(!rate)return '예상 완료일 산출 대기 · 최근 처리 기록 부족'
+ const batches=Math.ceil(remaining/rate)
+ const next=new Date(data.ts.slice(0,10)+'T01:10:00+09:00').getTime()
+ const offset=d.active||Date.parse(data.ts)<next?0:1
+ return '현재 대기분 예상 완료 '+kstAt(next+(offset+batches-1)*86400000).slice(0,10)+' · 하루 약 '+num(rate)+'건 기준, 신규 접수분 제외'
+}
+let previousAlerts=new Set()
+const canNotify=()=>typeof Notification!=='undefined'&&Notification.permission==='granted'
+function showAlerts(items){
+ const fresh=items.filter(item=>!previousAlerts.has(item))
+ previousAlerts=new Set(items)
+ $('alerts').hidden=!items.length
+ $('alerts').textContent=items.join('　·　')
+ document.title=(items.length?'[점검 '+items.length+'] ':'')+'JAY · 데이터 수집 모니터'
+ if(fresh.length&&canNotify()){
+  try{new Notification('JAY 수집 점검',{body:fresh.join('\n'),tag:'jay-collection'})}catch{}
+ }
+}
+function checkHealth(){
+ const items=[...data.alerts]
+ if(data.live_age==null||data.live_age>=900)items.push('실시간 뉴스 로그 15분 이상 미갱신 또는 없음')
+ if(data.run&&!data.run.finished_at){
+  if(!data.history_lock)items.push('과거 뉴스 수집 중단')
+  else if(!data.live_lock&&(data.history_age==null||data.history_age>=900))items.push('과거 뉴스 로그 확인 필요')
+ }
+ showAlerts(items)
+}
+function notificationLabel(){
+ $('notify').disabled=typeof Notification==='undefined'||Notification.permission!=='default'
+ $('notify').textContent=canNotify()?'브라우저 알림 허용됨':$('notify').disabled?'화면 알림만 사용':'브라우저 알림 켜기'
+}
+$('notify').onclick=async()=>{
+ try{await Notification.requestPermission()}finally{notificationLabel()}
+}
+notificationLabel()
+
 function dartPanel(d){
  const ready=d.saved!=null, pending=ready?d.total-d.saved-d.missing-d.retry:0
  const pct=d.total&&ready?(100*d.saved/d.total).toFixed(1)+'%':'—'
@@ -227,13 +274,14 @@ function dartPanel(d){
    stat('원문 ZIP 저장',d.saved??'—',ready?'최근 24시간 +'+num(d.recent)+'건':'')+
    stat('남은 원문',ready?pending+d.retry:'—',ready?'재시도 '+num(d.retry)+'건 포함':'')+
    stat('원문 없음',d.missing??'—','DART 응답 013 · 014')+'</div>'
- html+='<section>'+heading('공시 목록 · 수동 수집',d.gaps?num(d.gaps)+'일 완료 기록 누락':num(d.days)+'일 수집 완료',!!d.gaps)+
-   '<p>접수 기간 '+(d.first?d.first+' ~ '+d.last:'기록 없음')+' · 마지막 목록 처리 '+fullTime(d.completed)+'</p><small>원문 예약 작업은 새 접수일의 목록을 추가하지 않습니다. 누락 일수는 첫 완료일부터 마지막 완료일까지 계산합니다.</small></section>'
+ html+='<section>'+heading('공시 목록 · 매일 01:10',d.gaps?num(d.gaps)+'일 완료 기록 누락':num(d.days)+'일 수집 완료',!!d.gaps)+
+   '<p>접수 기간 '+(d.first?d.first+' ~ '+d.last:'기록 없음')+' · 마지막 목록 처리 '+fullTime(d.completed)+'</p><small>전날까지 누락된 목록을 먼저 채웁니다. 마지막 완료일 '+(d.through||'—')+'. 누락 일수는 첫 완료일부터 마지막 완료일까지 계산합니다.</small></section>'
  if(!ready)return html+'<section>원문 테이블이 없습니다. 다운로드 시작 여부를 확인하세요.</section>'
  const states={saved:'저장',missing:'원문 없음',pending:'대기',retry:'재시도'}
  return html+'<section>'+heading('원문 저장률 '+pct,d.active?'다운로드 중':'실행 중 아님')+
   '<progress aria-label="원문 저장률" max="'+(d.total||1)+'" value="'+d.saved+'"></progress>'+
   '<div class="row"><span>미처리 '+num(pending)+'건 · 재시도 '+num(d.retry)+'건</span><small>저장 용량 '+((d.bytes||0)/1024**3).toFixed(2)+' GiB · 마지막 확인 '+fullTime(d.checked)+'</small></div>'+
+  '<p>'+dartEstimate(d,pending+d.retry)+'</p>'+
   '<small>전체 목록 중 DB에 ZIP 저장이 기록된 비율입니다. 원문 없음은 남은 건수에서 제외합니다.</small></section>'+
   '<section><h2>최근 접수 공시</h2>'+grid(['접수일','기업','보고서','원문'],d.latest.map(r=>[r.receipt_date,r.corp_name,r.report_name,states[r.status]]))+'</section>'
 }
@@ -278,7 +326,7 @@ function render(){
  $('clock').textContent=data.ts.slice(5,19).replace('T',' ')+' KST'
  $('metrics').innerHTML=stat('전체 저장 기사',sum(a,'n'),new Set(a.map(x=>x.publisher)).size+'개 매체 · 기존 자료 포함')+card('실시간 · 1시간','REALTIME')+card('과거 · 1시간','BACKFILL')+stat('카테고리 누락',sum(a,'uncategorized'),'전체 저장 기사 기준')
  $('newsCount').textContent=num(sum(a,'n'))+'건'
- collectors()
+ collectors();checkHealth()
  graph();panel(false);panel(true);outlets();ops()
  $('quality').innerHTML=data.flags.map(r=>'<div class="row detail"><b>'+esc(r.publisher)+' · '+r.n+'건</b><span>표본 ID '+r.first_id+' / '+r.last_id+'</span></div>').join('')||'반복 후보 없음'
 }
@@ -286,11 +334,11 @@ async function load(){
  if(busy)return
  busy=true;$('reload').disabled=true
  try{const r=await fetch('/api/status',{signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error();data=await r.json();render();$('error').hidden=true}
- catch{$('error').hidden=false;$('error').textContent='갱신 실패 · 서버와 PostgreSQL 연결을 확인하세요. '+(data?'마지막 조회값을 유지합니다.':'');if(!data)$('clock').textContent='연결 실패'}
+ catch{showAlerts([...(data?.alerts||[]),'모니터 갱신 실패']);$('error').hidden=false;$('error').textContent='갱신 실패 · 서버와 PostgreSQL 연결을 확인하세요. '+(data?'마지막 조회값을 유지합니다.':'');if(!data)$('clock').textContent='연결 실패'}
  finally{busy=false;$('reload').disabled=false}
 }
 $('graphMode').onchange=()=>{if(data)graph()};$('reload').onclick=load;$('search').oninput=$('source').onchange=$('sort').onchange=outlets
 document.querySelectorAll('[data-range]').forEach(b=>b.onclick=()=>{range=Number(b.dataset.range);if(data)graph()})
-load();setInterval(()=>{if($('auto').checked&&!document.hidden)load()},30000)
+load();setInterval(()=>{if($('auto').checked&&(!document.hidden||canNotify()))load()},30000)
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&$('auto').checked)load()})
 </script></html>
