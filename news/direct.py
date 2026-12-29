@@ -15,7 +15,7 @@ from news import render
 from news.classification.categories import category_for, LEGACY_GROUP
 from news.sources.dated import DATED, dated_entries
 from news.sources.archive import SECTIONS, headlines
-from news.bodies import (ARTICLE_PATHS, FEEDS, KST, RESTRICTED_TEXT, Publisher, article_element, check_text,
+from news.bodies import (ARTICLE_PATHS, SCOPED_BODIES, FEEDS, KST, RESTRICTED_TEXT, Publisher, article_element, check_text,
                     extract, feed_entries, news1_text, normalize)
 
 from news.classification.sections import DEDICATED, EXTRA_FEEDS, EXTRA_LISTS, article_section, listing_label, published_time
@@ -136,6 +136,8 @@ def _extract_article(data, publisher, title):
         return None
     if re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.I):
         return None
+    if publisher in SCOPED_BODIES:
+        return check_text(article_element(data, publisher, doc=doc), None, direct=True)
     if publisher == "뉴스1":
         body = news1_text(data)
     else:

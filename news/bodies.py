@@ -146,10 +146,27 @@ def news1_text(data):
                      and isinstance(part.get("content"), str) and part["content"].strip())
 
 
+# A page-wide extractor can select related stories instead of a short article.
+# For these publishers a missing or ambiguous body must fail closed.
+SCOPED_BODIES = {
+    "국민일보": '//*[@id="articleBody"]',
+    "이투데이": '//div[contains(concat(" ",normalize-space(@class)," ")," articleView ")]',
+    "매일경제": '//div[contains(concat(" ",normalize-space(@class)," ")," news_cnt_detail_wrap ")]',
+    "전자신문": '//*[@id="articleBody"]',
+    "조선비즈": '//section[contains(concat(" ",normalize-space(@class)," ")," article-body ")]',
+}
+NON_BODY_CLASSES = {
+    "국민일보": {"article_recommend", "origin_btn_wrap", "ad_wrap_content"},
+    "이투데이": {"maj_list_wrap"},
+    "매일경제": {"ai-tabs", "is_blind", "content-loginDashboard"},
+    "전자신문": {"ad_newsroom1234"},
+    "조선비즈": {"arcad", "arcad-wrapper", "dfpAd"},
+}
+
 ARTICLE_PATHS = {
+    **SCOPED_BODIES,
     "한경비즈니스": '//div[@class="article-body"]',
     "헤럴드경제": '//*[@id="articleText"]',
-    "매일경제": '//div[@class="news_cnt_detail_wrap"]',
     "시사저널": '//div[@class="article-body"]',
     "연합뉴스": '//div[@class="story-news article"]',
     "머니투데이": '//*[@id="articleView"]',
@@ -161,25 +178,37 @@ ARTICLE_PATHS = {
 }
 
 
-def article_element(data, publisher):
-    doc = fromstring(data.decode("utf-8"))
+def article_element(data, publisher, *, doc=None):
+    if doc is None:
+        doc = fromstring(data.decode("utf-8", "replace"))
     nodes = doc.xpath(ARTICLE_PATHS[publisher])
     if len(nodes) != 1:
         return None
     node = nodes[0]
-    if publisher == "매일경제":
-        for item in node.xpath('.//*[@class="ai-tabs"]'):
-            item.drop_tree()
+    if publisher in SCOPED_BODIES:
+        excluded = NON_BODY_CLASSES[publisher]
+        for item in node.xpath('.//*[@class]'):
+            if excluded.intersection(item.classes):
+                item.drop_tree()
+        for cell in node.xpath('.//td|.//th'):
+            cell.tail = " " + (cell.tail or "")
+        for row in node.xpath('.//tr'):
+            row.tail = "\n" + (row.tail or "")
     for child in node.xpath(".//script|.//style|.//iframe|.//aside|.//button|.//nav|.//form|.//noscript|.//*[@hidden]"):
         child.drop_tree()
     for child in node.xpath(".//br|.//p|.//div|.//h2|.//h3"):
         child.tail = "\n" + (child.tail or "")
-    return "\n".join(line.strip() for line in node.text_content().splitlines() if line.strip())
+    text = node.text_content()
+    if publisher == "국민일보":
+        text = text.partition("GoodNews paper ⓒ")[0]
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
 
 
 def verified_text(data, summary, publisher=None):
     if re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.I):
         return None
+    if publisher in SCOPED_BODIES:
+        return check_text(article_element(data, publisher), summary)
     if publisher == "뉴스1":
         text = news1_text(data)
     else:
