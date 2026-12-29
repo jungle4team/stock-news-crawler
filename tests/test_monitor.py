@@ -1,0 +1,104 @@
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import monitor
+
+
+class MonitorTests(unittest.TestCase):
+    def tearDown(self):
+        monitor.CACHE.clear()
+
+    def test_report_cache(self):
+        monitor.CACHE.clear()
+        with patch.object(monitor, 'snapshot', return_value={"articles": []}) as query:
+            self.assertEqual(json.loads(monitor.report()), {"articles": []})
+            self.assertEqual(monitor.report(), monitor.report())
+            query.assert_called_once()
+            monitor.CACHE['expires'] = -1
+            monitor.report()
+            self.assertEqual(query.call_count, 2)
+
+    def test_telemetry(self):
+        import tempfile
+        import threading
+        from pathlib import Path
+        from news import telemetry as t
+        with tempfile.TemporaryDirectory() as root, patch.object(t, "DB", Path(root)/"metrics.db"), patch.object(t, "_local", threading.local()):
+            self.assertFalse(t.metrics(7)["available"])
+            with patch.object(t.time, "time", return_value=100000):
+                t.record(("매체", "live"), 429, 1.5, 3600)
+                t.record(("매체", "live"), 200, 1.5)
+                t.record(("매체", "live"), -1)
+                t.checkpoint(7, 14, 22, 3)
+                snapshot = t.metrics(7)
+                self.assertEqual(snapshot["starts"][0]["saved"], 14)
+                self.assertEqual(t.metrics(8)["starts"], [])
+                r = snapshot["calls"][0]
+                self.assertEqual((r["calls"],r["limited"],r["reused"],r["retry_until"]), (2,1,1,103600))
+            with patch.object(t.time, "time", return_value=103600):
+                self.assertEqual(t.metrics(7)["calls"], [])
+            t._local.conn.close()
+
+    def test_log_missing(self):
+        self.assertIsNone(monitor.log_age("missing-monitor-test.log"))
+
+    @unittest.skipUnless(os.environ.get('TEST_MONITOR') == '1', 'Needs local dashboard and Chrome')
+    def test_dashboard(self):
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel='chrome', headless=True)
+            page = browser.new_page(viewport={"width": 1280, "height": 940})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            url = f"http://127.0.0.1:{monitor.PORT}/"
+            page.goto(url)
+            page.wait_for_selector('#metrics strong')
+            self.assertEqual(page.locator('#metrics strong').count(), 4)
+            self.assertEqual(page.locator('#bars .bar').count(), 24)
+            page.click('[data-range="1"]')
+            self.assertEqual(page.locator('#bars .bar').count(), 12)
+            page.select_option('#graphMode','rt')
+            self.assertTrue(page.evaluate("Array.from(document.querySelectorAll('.bar .bf')).every(e=>e.style.height==='0%')"))
+            page.select_option('#source','history')
+            self.assertTrue(page.evaluate('''[ "live","history" ].every(m=>
+                sum(data.errors.filter(x=>x.mode===m&&x.final),"n")===sum(data[m],"failed"))'''))
+            page.fill('#search','매일경제')
+            self.assertIn('매일경제',page.inner_text('#outlets'))
+            page.wait_for_selector('#gapStats b')
+            self.assertIn('429', page.inner_text('#limits'))
+            self.assertIn('기존 기사', page.inner_text('#dupes'))
+            self.assertIn('실시간 누적',page.inner_text('#success'))
+            page.select_option('#gapPeriod','month')
+            page.select_option('#gapPub','매일경제')
+            self.assertEqual(page.locator('#calendar i').count(),30)
+            page.select_option('#gapPeriod','target')
+            self.assertGreater(page.locator('#calendar i').count(),365)
+            self.assertEqual(page.evaluate("reportRate([{status:'saved',n:3,failed:0,pending:0},{status:'unverified',n:2,pending:1,failed:0},{status:'existing',n:8,failed:0,pending:0}]).rate"), '75.0%')
+            page.click('#hist summary')
+            self.assertIn('목록 탐색',page.inner_text('#hist details'))
+            if os.environ.get('MONITOR_PREVIEW'):
+                page.screenshot(path=os.environ['MONITOR_PREVIEW'])
+            page.set_viewport_size({"width":375,"height":800})
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth"))
+            sample = page.request.get(url+'api/status').json()
+            sample['errors']=[dict(mode='history',publisher='매일경제',reason='HTTP 404 페이지 없음',n=7,final=True,lifetag=0),
+                              dict(mode='history',publisher='매일경제',reason='HTTP 429 호출 제한',n=2,final=False,lifetag=0)]
+            sample.update(history_lock=False,live_lock=False,live_age=901,
+                          run={"starts_at":"2026-01-01","ends_at":"2026-02-01","id":1,"finished_at":None})
+            page.route('**/api/status', lambda r: r.fulfill(json=sample))
+            page.click('#reload')
+            page.locator('#outlets').get_by_text('HTTP 429 호출 제한 · 재시도 2',exact=False).wait_for(timeout=5000)
+            self.assertIn('중단 확인 필요',page.inner_text('#hist'))
+            self.assertIn('로그 확인 필요',page.inner_text('#live'))
+            self.assertIn('HTTP 404 페이지 없음 · 최종 7', page.inner_text('#outlets'))
+            self.assertIn('HTTP 429 호출 제한 · 재시도 2', page.inner_text('#outlets'))
+            self.assertIn('HTTP 404',page.inner_text('#hist .causes'))
+            page.unroute('**/api/status')
+            page.route('**/api/status',lambda r:r.fulfill(status=503))
+            page.click('#reload')
+            page.wait_for_selector('#error',timeout=3000)
+            self.assertEqual(page.locator('#metrics strong').count(),4)
+            self.assertEqual(errors,[])
+            browser.close()
