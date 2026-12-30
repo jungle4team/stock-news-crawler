@@ -21,13 +21,25 @@ BODY = "이번 분기에는 반도체 수출이 늘고 생산 시설 투자가 �
 class RecoveryTests(unittest.TestCase):
     def test_only_empty_public_article_is_a_candidate(self):
         with patch("news.direct.extract", return_value=None):
-            self.assertEqual(direct._extract_article(PAGE, render.OUTLET, TITLE), "")
+            self.assertEqual(direct.read_page(PAGE, render.OUTLET, TITLE), (TITLE, ""))
             self.assertIsNone(direct.read_article(PAGE, render.OUTLET, TITLE))
-            self.assertIsNone(direct._extract_article(PAGE, render.OUTLET, "무관한 제목"))
+            self.assertEqual(direct.read_page(PAGE, render.OUTLET, "무관한 제목"), (None, None))
             for flag in (b'"isAccessibleForFree": false', "유료회원 전용 기사".encode()):
-                self.assertIsNone(direct._extract_article(PAGE+flag, render.OUTLET, TITLE))
+                self.assertIsNone(direct.read_page(PAGE+flag, render.OUTLET, TITLE)[1])
         with patch("news.direct.extract", return_value="짧은 본문"):
-            self.assertIsNone(direct._extract_article(PAGE, render.OUTLET, TITLE))
+            self.assertIsNone(direct.read_page(PAGE, render.OUTLET, TITLE)[1])
+
+    @patch("news.direct.extract", return_value=BODY)
+    def test_page_title_priority_and_listing_check(self, extract):
+        meta = f'<meta property="og:title" content="[속보] {TITLE}">'.encode()
+        heading = f'<h1><span>{TITLE}</span> 수정</h1>'.encode()
+        self.assertEqual(direct.read_page(PAGE + heading + meta, render.OUTLET, TITLE)[0],
+                         "[속보] " + TITLE)
+        self.assertEqual(direct.read_page(PAGE + heading, render.OUTLET, TITLE)[0],
+                         TITLE + " 수정")
+        self.assertEqual(direct.read_page(PAGE, render.OUTLET, "[속보] 반도체"), (None, None))
+        self.assertEqual(direct.read_page(PAGE, render.OUTLET, "[속보] 다른 기사"), (None, None))
+        self.assertEqual(extract.call_count, 2)
 
     def process(self, documents, browser=True, name=render.OUTLET):
         db = MagicMock()
@@ -50,13 +62,15 @@ class RecoveryTests(unittest.TestCase):
         def render_pages(site, pages):
             self.assertEqual(save.call_args.args[2], ordinary)
             self.assertEqual(set(pages), {URL, wrong, bad})
-            return {URL: PAGE+b"rendered", wrong: b"<title>other</title>",
+            rendered = PAGE + f'<meta property="og:title" content="[속보] {TITLE}">'.encode()
+            return {URL: rendered, wrong: b"<title>other</title>",
                     bad: PAGE+b'"isAccessibleForFree":false'}
         browser.side_effect = render_pages
         with patch("news.direct.extract", side_effect=[None, None, None, BODY, BODY]):
             counts, db = self.process({URL: PAGE, wrong: PAGE, bad: PAGE, ordinary: PAGE})
         self.assertEqual(counts, {"saved": 2, "rendered": 1, "unverified": 2})
         self.assertEqual(save.call_args.args[2], URL)
+        self.assertEqual(save.call_args.args[3], "[속보] " + TITLE)
         self.assertEqual(save.call_args.kwargs, {"rendered": True})
         self.assertEqual(db.execute.call_count, 3)
 

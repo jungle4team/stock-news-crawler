@@ -25,9 +25,13 @@ def deliver(db, run, url):
     history.article(db, site, 'SBS', run, STAMP-DAY, STAMP+DAY, (url, 'Fixture', STAMP, 'IT'))
 
 
+def fixture_page(data, name, title):
+    return title, 'fixture body'
+
+
 def offline_parser():
     history.article_section = lambda *args: 'IT'
-    history.read_article = lambda *args: 'fixture body'
+    history.read_page = fixture_page
 
 
 def interrupted(run, url, directory):
@@ -62,7 +66,7 @@ class RecoveryTests(unittest.TestCase):
         }))
         cls.enterClassContext(patch.object(telemetry, 'DB', cls.tmp / 'metrics.sqlite3'))
         cls.enterClassContext(patch.object(history, 'article_section', lambda *args: 'IT'))
-        cls.enterClassContext(patch.object(history, 'read_article', lambda *args: 'fixture body'))
+        cls.enterClassContext(patch.object(history, 'read_page', fixture_page))
         subprocess.run(['initdb', '-D', cls.pg, '--auth=trust', '--no-locale', '--encoding=UTF8'],
                        check=True, stdout=subprocess.DEVNULL)
         cls.addClassCleanup(cls.stop)
