@@ -40,7 +40,7 @@ class HistoryTests(unittest.TestCase):
             db, site = MagicMock(), MagicMock()
             db.execute.return_value.fetchone.return_value = exists
             site.get.return_value = b"<html></html>"
-            with patch("news.history.read_article", return_value=None):
+            with patch("news.history.read_page", return_value=(None, None)):
                 article(db, site, "SBS", 1, self.start, self.end, ("url", "title", stamp, None))
             self.assertEqual(db.execute.call_args.args[1][0], expected)
             self.assertFalse(any("INSERT INTO" in c.args[0] for c in db.execute.call_args_list))

@@ -43,7 +43,7 @@ class NewsOutboxTests(PipelineCase):
         site.get.return_value = b'<html></html>'
         with (
             patch('news.history.article_section', return_value='IT'),
-            patch('news.history.read_article', return_value=text),
+            patch('news.history.read_page', return_value=('title', text)),
         ):
             history.article(
                 self.db, site, '일보', run, self.now, end, (url, 'title', self.now, None)
@@ -230,6 +230,41 @@ class LiveIdentityTests(PipelineCase):
         return self.db.execute(
             "SELECT article_id,reused FROM news.publisher_queue WHERE status='saved'"
         ).fetchone()
+
+    def save_history_page(self, listed_title, page):
+        site = Mock()
+        site.get.return_value = page
+        history.article(
+            self.db, site, self.publisher, 1, self.now, self.now + timedelta(days=1),
+            (self.url, listed_title, self.now, None),
+        )
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 1)
+
+    def headlines(self):
+        return self.db.execute("""SELECT document_version,input->>'title',processing_mode
+            FROM pipeline.document_versions JOIN pipeline.outbox
+            USING (source,document_id,document_version) ORDER BY document_version""").fetchall()
+
+    def test_history_and_live_use_same_page_title_despite_different_listings(self):
+        full = '[속보] ' + self.title
+        page = self.page(full, self.text)
+        self.save_history_page(self.title, page)
+        self.assertEqual(self.process_live(full, page), (1, True))
+        self.assertEqual(self.headlines(), [(1, full, 'BACKFILL')])
+
+    def test_listing_only_prefix_does_not_change_the_stored_title(self):
+        page = self.page(self.title, self.text)
+        self.save_history_page(self.title, page)
+        self.assertEqual(self.process_live('[속보] ' + self.title, page), (1, True))
+        self.assertEqual(self.headlines(), [(1, self.title, 'BACKFILL')])
+
+    def test_page_title_edit_alone_is_a_revision(self):
+        self.save_history_page(self.title, self.page(self.title, self.text))
+        corrected = '[정정] ' + self.title
+        self.process_live(self.title, self.page(corrected, self.text))
+        self.assertEqual(self.headlines(), [
+            (1, self.title, 'BACKFILL'), (2, corrected, 'REALTIME'),
+        ])
 
     def seed_naver(self, external_id='old', publisher=None):
         self.db.execute(

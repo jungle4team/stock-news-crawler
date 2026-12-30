@@ -22,7 +22,7 @@ from news.classification.categories import LEGACY_GROUP, category_for
 from news.database import database
 from news.sources.dated import DATED, rows
 from news.sources.edaily import SECTIONS as EDAILY_SECTIONS
-from news.direct import ERRORS, read_article, section_rows
+from news.direct import ERRORS, read_page, section_rows
 from news.classification.sections import EXTRA_FEEDS, EXTRA_LISTS, article_section, listing_label, published_time
 
 MONTHLY = {
@@ -372,7 +372,7 @@ def article(db,site,name,run,start,end,row):
             elif not section or (name=="더팩트" and not category_for(section)):
                 status="excluded"
             else:
-                body=read_article(data,name,title)
+                title, body = read_page(data, name, title)
                 status="saved" if body else "unverified"
         with db.transaction():
             if status=="saved":

@@ -123,20 +123,39 @@ def enqueue(db, site, name, now):
     return len(entries)
 
 
-def _extract_article(data, publisher, title):
-    """Only a matching public page with no extracted text returns an empty string."""
-    # Confirm the fetched document is the headline we queued, not a login or error page.
+def _page_headline(doc, listed_title):
+    """Select a matching page headline in the same order for every collector."""
+    key = normalize(listed_title)
+    if not key:
+        return None
+    # Some feeds add a breaking-news tag. Only drop it for an exact match
+    # to the whole page headline, never from the headline we actually store.
+    plain = None
+    if listed_title.startswith("[속보]"):
+        plain = normalize(listed_title.removeprefix("[속보]"))
+        if not plain:
+            return None
+    headers = doc.xpath('//meta[@property="og:title"]/@content')
+    headers.extend(h.text_content() for h in doc.xpath('//h1'))
+    headers.extend(doc.xpath('//title/text()'))
+    for header in headers:
+        headline = " ".join(header.split())
+        candidate = normalize(headline)
+        if key in candidate or plain == candidate:
+            return headline
+    return None
+
+
+def read_page(data, publisher, listed_title):
+    """Return the page headline and body. Only '' (not None) allows browser recovery."""
     doc = fromstring(data.decode("utf8", "replace"))
-    headers = doc.xpath('//meta[@property="og:title"]/@content|//title/text()|//h1//text()')
-    key = normalize(title)
-    if publisher == "더팩트" and title.endswith(".."):
-        full = doc.xpath('//meta[@property="og:title"]/@content')
-        if full and len(key) >= 15 and normalize(full[0]).startswith(key):
-            key = normalize(full[0])
-    if not key or not any(key in normalize(h) for h in headers):
-        return None
-    if re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.I):
-        return None
+    headline = _page_headline(doc, listed_title)
+    if not headline or re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.I):
+        return None, None
+    return headline, _extract_body(data, publisher, doc)
+
+
+def _extract_body(data, publisher, doc):
     if publisher in SCOPED_BODIES:
         return check_text(article_element(data, publisher, doc=doc), None, direct=True)
     if publisher == "뉴스1":
@@ -156,7 +175,7 @@ def _extract_article(data, publisher, title):
 
 
 def read_article(data, publisher, title):
-    return _extract_article(data, publisher, title) or None
+    return read_page(data, publisher, title)[1] or None
 
 
 def _existing_article(db, name, url, title, stamp, body):
@@ -276,11 +295,11 @@ def retry_empty(db, site, pending, counts):
         if data:
             try:
                 section = article_section(render.OUTLET, url, data, hint)
-                body = read_article(data, render.OUTLET, title) if section else None
+                headline, body = read_page(data, render.OUTLET, title) if section else (None, None)
             except ERRORS:
                 body = None
             if body:
-                store_article(db, render.OUTLET, url, title, stamp, body, section, rendered=True)
+                store_article(db, render.OUTLET, url, headline, stamp, body, section, rendered=True)
                 counts["saved"] += 1
                 counts["rendered"] += 1
                 continue
@@ -332,9 +351,9 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
                         db.execute("""UPDATE news.publisher_queue SET processed_at=clock_timestamp(),status='no_section_match',error=NULL,
                             attempts=attempts+1,next_try=NULL WHERE url=%s""", (url,))
                         continue
-                    body = _extract_article(data, name, title)
+                    headline, body = read_page(data, name, title)
                     if body:
-                        store_article(db, name, url, title, stamp, body, section)
+                        store_article(db, name, url, headline, stamp, body, section)
                         counts["saved"] += 1
                         continue
                     if (body == "" and browser and name == render.OUTLET
