@@ -169,14 +169,15 @@ def store_article(db, name, url, title, stamp, body, section, *, rendered=False)
         ids = [i for i, _, _, link, text in prior if link == url and text]
         matches = [i for i, old, summary, _, text in prior if not text
                    and matches_listing(old, summary, title, body)]
+        # A listing timestamp may differ from the article page. Keep the stored
+        # publication time on both the URL match and the external-ID conflict.
         if ids:
             article_id = min(ids)
             db.execute("""UPDATE news.news_articles SET content=%s,
                 title=CASE WHEN source='PUBLISHER' THEN %s ELSE title END,
-                published_at=CASE WHEN source='PUBLISHER' THEN %s ELSE published_at END,
                 publisher=CASE WHEN source='PUBLISHER' THEN %s ELSE publisher END,
                 content_checked_at=now(),content_fetched_at=now()
-                WHERE id=%s""", (body,title,stamp,name,article_id))
+                WHERE id=%s""", (body,title,name,article_id))
         elif len(matches) == 1:
             article_id = matches[0]
             db.execute("""UPDATE news.news_articles SET content=%s, content_url=%s,
@@ -191,7 +192,7 @@ def store_article(db, name, url, title, stamp, body, section, *, rendered=False)
                  content,content_url,content_status,content_checked_at,content_fetched_at)
                 VALUES ('PUBLISHER',%s,%s,%s,%s,%s,%s,%s,%s,'saved',now(),now())
                 ON CONFLICT (source,external_id) DO UPDATE SET crawled_at=now(),
-                    title=excluded.title,publisher=excluded.publisher,published_at=excluded.published_at,
+                    title=excluded.title,publisher=excluded.publisher,
                     content=excluded.content,content_url=excluded.content_url,content_status='saved',
                     content_checked_at=now(),content_fetched_at=now() RETURNING id""",
                 (url,title,name,url,stamp,Jsonb(metadata),

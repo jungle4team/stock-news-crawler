@@ -1,7 +1,7 @@
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
-from news import bodies, history
+from news import bodies, direct, history
 from tests.pipeline_case import PipelineCase
 
 
@@ -125,6 +125,42 @@ class NewsOutboxTests(PipelineCase):
                 WHERE source='PUBLISHER' AND document_version=2"""),
             'REALTIME',
         )
+
+    def test_live_replay_keeps_history_publication_time(self):
+        url = 'https://example.org/a'
+        listed = self.now + timedelta(seconds=40)
+        self.db.execute(
+            """INSERT INTO news.publisher_queue(url,publisher,title,title_key,published_at)
+               VALUES (%s,'일보','title','title',%s)""",
+            (url, listed),
+        )
+        self.assertEqual(self.collect_history(url, 'original'), 'saved')
+        versions = """SELECT document_version,processing_mode,input->>'content',
+                             (input->>'published_at')::timestamptz
+                      FROM pipeline.document_versions JOIN pipeline.outbox
+                      USING (source,document_id,document_version) ORDER BY document_version"""
+        first = (1, 'BACKFILL', 'original', self.now)
+        with patch('news.direct.telemetry.record'):
+            direct.store_article(self.db, '일보', url, 'title', listed, 'original', 'IT')
+        self.assertEqual(self.one('SELECT status FROM news.publisher_queue'), 'saved')
+        self.assertEqual(self.db.execute(versions).fetchall(), [first])
+
+        direct.store_article(self.db, '일보', url, 'title', listed, 'revision', 'IT')
+        self.assertEqual(
+            self.db.execute(versions).fetchall(), [first, (2, 'REALTIME', 'revision', self.now)]
+        )
+
+    def test_publisher_id_conflict_keeps_publication_time(self):
+        url = 'https://example.org/a'
+        self.assertEqual(self.collect_history(url, 'original'), 'saved')
+        # A legacy row without a content URL is found only by the INSERT conflict.
+        self.db.execute('UPDATE news.news_articles SET content_url=NULL')
+        direct.store_article(
+            self.db, '일보', url, 'title', self.now + timedelta(seconds=40), 'original', 'IT'
+        )
+        self.assertEqual(self.one('SELECT published_at FROM news.news_articles'), self.now)
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 1)
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.document_versions'), 1)
 
     def test_direct_first_fill(self):
         text = '가나다라마바사아자차카타파하' * 20
