@@ -170,6 +170,13 @@ def save(db, number, path, data, error, collected_at=_FRESH_BYTES, *, mode='BACK
     return status
 
 
+def reserve_backfill(db, number):
+    # Collectors use autocommit. Commit the intent before a download or file
+    # installation can be interrupted, without overwriting the first choice.
+    db.execute("""UPDATE disclosure.filings SET archive_request_mode='BACKFILL'
+        WHERE source='DART' AND filing_id=%s AND archive_request_mode IS NULL""", (number,))
+
+
 def run(db, session, end, limit, key, *, start=None, prioritize_from=None, realtime_day=None):
     if not db.execute("SELECT pg_try_advisory_lock(hashtext('disclosure.documents'))").fetchone()[0]:
         raise StopDownload('another collector is running')
@@ -203,6 +210,7 @@ def run(db, session, end, limit, key, *, start=None, prioritize_from=None, realt
         path = ROOT / 'data' / 'dart' / day.isoformat() / (number + '.zip')
         if not path.resolve().is_relative_to((ROOT / 'data' / 'dart').resolve()):
             raise StopDownload('invalid archive destination')
+        reserve_backfill(db, number)
         data, error, collected_at = download(session, key, number, path)
         status = save(db, number, path, data, error, collected_at)
         counts[status] += 1

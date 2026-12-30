@@ -22,6 +22,8 @@ TEST_PIPELINE=1 .venv/bin/python -m unittest -v tests.test_dart_outbox
 2. `disclosure.documents.run`은 다운로드 한도 적용 전에 전날 접수분 중 처리 이력이 없는 건을 `disclosure.filings.archive_request_mode`에 REALTIME으로 표시한다. 목록만으로 이벤트를 만들지 않는다. 과거 수집 실패 건은 실시간으로 전환하지 않는다.
 3. 최초 ZIP 저장 시 요청이 있으면 해당 모드를 우선한다. 한도 초과, 네트워크 재시도, 중단 후 재실행이나 수동 복구에도 요청이 유지된다. 기존 saved 건의 수집 이력은 유지한다. 발행기는 Outbox의 처리 모드로 토픽을 결정한다.
 
+수동 소급과 과거 누락분은 한도 안에서 실제 다운로드를 시작할 건만 선택하고, 네트워크 요청 전에 별도 자동 커밋으로 BACKFILL을 기록한다. 먼저 지정된 모드는 변경하지 않는다. 파일 설치 후 DB 롤백이 발생해도 다음 실행은 최초 모드를 유지한다. 예약 자체는 원문 저장이나 이벤트 등록이 아니다.
+
 ## 파일과 DB 대조
 
 - 공시 목록은 이벤트를 만들지 않는다. disclosure.documents.save는 접수번호 XML과 CRC를 검사하고 새 파일을 원자적으로 연결한다. saved 메타데이터와 실제 파일의 크기·SHA-256·CRC를 대조한 뒤 버전과 Outbox를 같은 트랜잭션에서 커밋한다. 같은 접수번호에 새 바이트가 주어지면 접수번호.해시.zip에 보존한다. 기존 saved 건은 정기 실행이 다시 다운로드하지 않는다.

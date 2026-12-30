@@ -162,3 +162,42 @@ class DartOutboxTests(DartCase):
         documents.recover(self.db, doc, hashlib.sha256(data).hexdigest(), 'BACKFILL')
         self.assertEqual(self.one('SELECT processing_mode FROM pipeline.outbox'), 'REALTIME')
         self.assertEqual(self.one('SELECT collection_mode FROM disclosure.documents'), 'REALTIME')
+
+    def test_manual_interruption_before_commit_keeps_first_route(self):
+        doc, path, data = self.filing('dart_correction')
+        end = self.now.date()
+        self.run_batch(end, daily_run=False, limit=0)
+        self.assertIsNone(self.one('SELECT archive_request_mode FROM disclosure.filings'))
+
+        def response(*args):
+            # Observe the committed choice from an independent connection, before I/O.
+            self.assertEqual(self.one('SELECT archive_request_mode FROM disclosure.filings'), 'BACKFILL')
+            return data, None, self.now
+
+        with (
+            patch.object(documents, 'download', side_effect=response),
+            patch.object(documents, 'capture', side_effect=RuntimeError('interrupted')),
+            self.assertRaisesRegex(RuntimeError, 'interrupted'),
+        ):
+            self.run_batch(end, daily_run=False)
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.one('SELECT count(*) FROM disclosure.documents'), 0)
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
+        self.run_batch(end)
+        self.run_batch(end)
+        self.assertEqual(self.db.execute(
+            'SELECT document_id,collection_mode,processing_mode FROM pipeline.outbox'
+        ).fetchall(), [(doc, 'BACKFILL', 'BACKFILL')])
+        self.assertIsNone(self.one('SELECT collected_at FROM pipeline.snapshots'))
+
+    def test_concurrent_reservation_keeps_prior_mode(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        doc, _, _ = self.filing()
+        with self.connect() as other, ThreadPoolExecutor(max_workers=1) as pool:
+            with self.db.transaction():
+                self.db.execute("UPDATE disclosure.filings SET archive_request_mode='REALTIME'")
+                pending = pool.submit(documents.reserve_backfill, other, doc)
+            pending.result(timeout=5)
+        self.assertEqual(self.one('SELECT archive_request_mode FROM disclosure.filings'), 'REALTIME')
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
