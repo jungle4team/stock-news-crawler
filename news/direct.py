@@ -159,31 +159,39 @@ def read_article(data, publisher, title):
     return _extract_article(data, publisher, title) or None
 
 
+def _existing_article(db, name, url, title, stamp, body):
+    # The publisher URL identifies a PUBLISHER row. A NAVER link can be reused
+    # or redirected, so verify even an already populated row before updating it.
+    prior = db.execute("""SELECT id,source,title,summary,content IS NOT NULL
+        FROM news.news_articles
+        WHERE (source='PUBLISHER' AND external_id=%s)
+           OR (source='NAVER' AND publisher=%s AND
+               (content_url=%s OR (content IS NULL AND published_at BETWEEN %s AND %s)))
+        ORDER BY id FOR UPDATE""",
+        (url, name, url, stamp-timedelta(hours=1), stamp+timedelta(hours=1))).fetchall()
+    matches = []
+    for article_id, source, old_title, summary, saved in prior:
+        if source == 'PUBLISHER':
+            return article_id, saved
+        if matches_listing(old_title, summary, title, body):
+            matches.append((article_id, saved))
+    return matches[0] if len(matches) == 1 else None
+
+
 def store_article(db, name, url, title, stamp, body, section, *, rendered=False):
     with db.transaction():
-        # Preserve existing IDs and candidate FKs when repairing a legacy listing.
-        prior = db.execute("""SELECT id,title,summary,content_url,content FROM news.news_articles
-            WHERE content_url=%s OR (publisher=%s AND source='NAVER'
-            AND published_at BETWEEN %s AND %s)""",
-            (url, name, stamp-timedelta(hours=1), stamp+timedelta(hours=1))).fetchall()
-        ids = [i for i, _, _, link, text in prior if link == url and text]
-        matches = [i for i, old, summary, _, text in prior if not text
-                   and matches_listing(old, summary, title, body)]
+        existing = _existing_article(db, name, url, title, stamp, body)
         # A listing timestamp may differ from the article page. Keep the stored
         # publication time on both the URL match and the external-ID conflict.
-        if ids:
-            article_id = min(ids)
-            db.execute("""UPDATE news.news_articles SET content=%s,
+        if existing:
+            article_id, reused = existing
+            db.execute("""UPDATE news.news_articles SET content=%s,content_url=%s,
                 title=CASE WHEN source='PUBLISHER' THEN %s ELSE title END,
                 publisher=CASE WHEN source='PUBLISHER' THEN %s ELSE publisher END,
-                content_checked_at=now(),content_fetched_at=now()
-                WHERE id=%s""", (body,title,name,article_id))
-        elif len(matches) == 1:
-            article_id = matches[0]
-            db.execute("""UPDATE news.news_articles SET content=%s, content_url=%s,
                 content_status='saved',content_checked_at=now(),content_fetched_at=now()
-                WHERE id=%s AND content IS NULL""", (body,url,article_id))
+                WHERE id=%s""", (body,url,title,name,article_id))
         else:
+            reused = False
             metadata = dict(title=title, url=url, section=section, published_at=stamp.isoformat())
             if rendered:
                 metadata["renderer"] = "crawl4ai"
@@ -206,8 +214,8 @@ def store_article(db, name, url, title, stamp, body, section, *, rendered=False)
         updated = db.execute("""UPDATE news.publisher_queue
             SET processed_at=clock_timestamp(),article_id=%s,status='saved',error=NULL,reused=%s,
                 attempts=attempts+1,next_try=NULL
-            WHERE url=%s AND article_id IS NULL""", (article_id, bool(ids), url))
-    if ids and updated.rowcount:
+            WHERE url=%s AND article_id IS NULL""", (article_id, reused, url))
+    if reused and updated.rowcount:
         telemetry.record((name, "live"), -1)
 
 

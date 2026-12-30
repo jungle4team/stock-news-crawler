@@ -150,10 +150,10 @@ class NewsOutboxTests(PipelineCase):
             self.db.execute(versions).fetchall(), [first, (2, 'REALTIME', 'revision', self.now)]
         )
 
-    def test_publisher_id_conflict_keeps_publication_time(self):
+    def test_publisher_external_id_keeps_publication_time(self):
         url = 'https://example.org/a'
         self.assertEqual(self.collect_history(url, 'original'), 'saved')
-        # A legacy row without a content URL is found only by the INSERT conflict.
+        # A legacy row without a content URL can still be found by its external ID.
         self.db.execute('UPDATE news.news_articles SET content_url=NULL')
         direct.store_article(
             self.db, '일보', url, 'title', self.now + timedelta(seconds=40), 'original', 'IT'
@@ -200,3 +200,89 @@ class NewsOutboxTests(PipelineCase):
         self.live()
         self.assertEqual(self.db.execute(queue).fetchone(), saved)
         self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 1)
+
+
+class LiveIdentityTests(PipelineCase):
+    publisher = '국민일보'
+    url = 'https://example.org/story/1'
+    title = '가상전자 반도체 연구개발 계획 발표'
+    text = ('가상전자 반도체 연구개발 계획과 올해 신규 인력 채용에 관한 실습용 기사입니다. ' * 8).strip()
+
+    def page(self, title, body):
+        return (f'<meta property="og:title" content="{title}">'
+                f'<meta property="article:section" content="경제">'
+                f'<div id="articleBody">{body}</div>').encode()
+
+    def process_live(self, listed_title, page):
+        self.db.execute(
+            """INSERT INTO news.publisher_queue(url,publisher,title,title_key,published_at)
+               VALUES (%s,%s,%s,%s,%s)""",
+            (self.url, self.publisher, listed_title, bodies.normalize(listed_title), self.now),
+        )
+        site = Mock(stopped=False, feed=None, refresh=False)
+        site.get.return_value = page
+        with patch('news.direct.telemetry.record'):
+            result = direct.process_outlet(
+                self.connect, self.publisher, drain=True, browser=False, live_site=site
+            )
+        self.assertEqual(result['saved'], 1)
+        site.get.assert_called_once_with(self.url)
+        return self.db.execute(
+            "SELECT article_id,reused FROM news.publisher_queue WHERE status='saved'"
+        ).fetchone()
+
+    def seed_naver(self, external_id='old', publisher=None):
+        self.db.execute(
+            """INSERT INTO news.news_articles
+               (source,external_id,title,publisher,url,published_at,summary,raw_data,
+                content_url,content_status,content,collection_mode)
+               VALUES ('NAVER',%s,%s,%s,'https://example.org/old',%s,%s,'{}',%s,'saved',%s,NULL)""",
+            (external_id, self.title, publisher or self.publisher, self.now - timedelta(days=365),
+             self.text[:70], self.url, self.text),
+        )
+
+    def test_reused_url_does_not_replace_saved_naver_article(self):
+        self.seed_naver()
+        title = '모의자동차 신차 출시'
+        body = ('모의자동차는 신형 전기차를 다음 달부터 출시하고 충전 시설도 늘릴 예정입니다. ' * 9).strip()
+        article_id, reused = self.process_live(title, self.page(title, body))
+        self.assertFalse(reused)
+        # Both sources now have the same link. A replay must reuse the publisher row.
+        direct.store_article(self.db, self.publisher, self.url, title, self.now, body, '경제')
+        self.assertEqual(
+            self.db.execute("""SELECT id,source,title,content FROM news.news_articles
+                               ORDER BY id""").fetchall(),
+            [(1, 'NAVER', self.title, self.text), (article_id, 'PUBLISHER', title, body)],
+        )
+        self.assertEqual(
+            self.db.execute("""SELECT source,document_id,document_version,processing_mode
+                               FROM pipeline.outbox ORDER BY source""").fetchall(),
+            [('NAVER', '1', 1, 'REALTIME'), ('PUBLISHER', str(article_id), 1, 'REALTIME')],
+        )
+
+    def test_verified_naver_revision_keeps_id_and_original(self):
+        self.seed_naver()
+        revised = self.text + ' 추가 보도입니다.'
+        self.assertEqual(self.process_live(self.title, self.page(self.title, revised)), (1, True))
+        self.assertEqual(
+            self.db.execute("""SELECT source,document_id,collection_mode,input->>'content'
+                       FROM pipeline.document_versions ORDER BY document_version""").fetchall(),
+            [('NAVER', '1', None, self.text), ('NAVER', '1', None, revised)],
+        )
+
+    def test_saved_naver_requires_one_matching_publisher_title_and_summary(self):
+        for case in ('publisher', 'title', 'summary', 'ambiguous'):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                self.seed_naver(publisher='다른일보' if case == 'publisher' else self.publisher)
+                if case == 'ambiguous':
+                    self.seed_naver('another')
+                title = '다른 제목' if case == 'title' else self.title
+                text = '대체 에너지 투자 확대' * 25 if case == 'summary' else self.text + ' 수정'
+                direct.store_article(self.db, self.publisher, self.url, title, self.now, text, '경제')
+                self.assertEqual(
+                    self.one("SELECT count(*) FROM news.news_articles WHERE source='PUBLISHER'"), 1
+                )
+                self.assertEqual(
+                    self.one("SELECT max(document_version) FROM pipeline.outbox WHERE source='NAVER'"),
+                    1,
+                )
