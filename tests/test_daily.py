@@ -1,6 +1,6 @@
 from datetime import datetime
 from unittest import TestCase
-from unittest.mock import patch, call
+from unittest.mock import patch, call, ANY
 
 from disclosure import daily
 
@@ -11,10 +11,11 @@ class DailyTests(TestCase):
             setattr(self, name, self.enterContext(patch.object(daily, name)))
         self.datetime.now.return_value = datetime(2026, 12, 29, 1, 10, tzinfo=daily.KST)
         self.MARKER.exists.return_value = False
+        self.refresh = self.enterContext(patch.object(daily, 'refresh_list'))
         self.db = self.database.return_value.__enter__.return_value
 
     def test_resume_and_no_duplicate(self):
-        self.db.execute.return_value.fetchone.return_value = (275865, 1, 3)
+        self.db.execute.return_value.fetchone.return_value = (True,)
         daily.daily()
         self.MARKER.write_text.assert_called_once_with('2026-12-29')
         self.MARKER.exists.return_value = True
@@ -23,15 +24,31 @@ class DailyTests(TestCase):
         self.run.assert_called_once()
         self.subprocess.run.assert_not_called()
 
-    def test_complete(self):
-        self.db.execute.return_value.fetchone.return_value = (275865, 0, 3)
+    def test_continues_after_backfill(self):
         daily.daily()
-        self.assertEqual(self.subprocess.run.call_args_list, [
-            call(['launchctl', verb, daily.TARGET], check=True)
-            for verb in ('disable', 'bootout')])
+        end = self.datetime.now.return_value.date()
+        self.refresh.assert_called_once_with(self.db, ANY, end, self.api_key.return_value)
+        self.assertEqual(self.run.call_args.kwargs['start'], daily.START)
+        self.assertEqual(self.run.call_args.kwargs['prioritize_from'], daily.END)
+        self.assertEqual(self.run.call_args.args[2], end)
+        self.subprocess.run.assert_not_called()
 
     def test_quota(self):
         self.run.side_effect = daily.StopDownload('OpenDART 020')
-        daily.daily()
+        with self.assertRaises(SystemExit):
+            daily.daily()
         self.MARKER.write_text.assert_called_once_with('2026-12-29')
         self.subprocess.run.assert_not_called()
+
+
+class ListingTests(TestCase):
+    def test_resume_gaps_and_zero_day(self):
+        from unittest.mock import MagicMock
+        from datetime import timedelta
+        db = MagicMock()
+        day = daily.START
+        db.execute.return_value = [(day,), (day + timedelta(days=2),)]
+        with patch.object(daily, 'collect_day', return_value=[]) as collect, patch.object(daily, 'save_day') as save:
+            daily.refresh_list(db, None, day + timedelta(days=4), 'key')
+            self.assertEqual(collect.call_count, 2)
+            self.assertEqual(save.call_args_list, [call(db, day + timedelta(days=i), []) for i in (1, 3)])
