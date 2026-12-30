@@ -12,6 +12,11 @@ CREATE TABLE IF NOT EXISTS disclosure.documents (
     CHECK (status <> 'saved' OR (file_path IS NOT NULL AND size_bytes IS NOT NULL AND sha256 IS NOT NULL))
 );
 
+-- Record daily selection before the download limit, retries or a restart.
+-- Existing listings without an explicit request use the historical path.
+ALTER TABLE disclosure.filings ADD COLUMN IF NOT EXISTS archive_request_mode text
+    CHECK (archive_request_mode IN ('REALTIME','BACKFILL'));
+
 ALTER TABLE disclosure.documents ADD COLUMN IF NOT EXISTS collection_mode text;
 
 -- Candidates still need on-disk verification before capture.

@@ -1,2 +1,3 @@
 -r requirements.txt
+-r requirements-publisher.txt
 jsonschema>=4,<5

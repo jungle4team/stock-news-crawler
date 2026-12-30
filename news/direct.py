@@ -13,11 +13,12 @@ from psycopg.types.json import Jsonb
 
 from news import render
 from news.publication import listing, precision
+from news import telemetry, failures, lifetag
 from news.classification.categories import category_for, LEGACY_GROUP
 from news.sources.dated import DATED, dated_entries
 from news.sources.archive import SECTIONS, headlines
-from news.bodies import (ARTICLE_PATHS, FEEDS, KST, RESTRICTED_TEXT, Publisher, article_element, check_text,
-                    extract, feed_entries, news1_text, normalize)
+from news.bodies import (ARTICLE_PATHS, SCOPED_BODIES, FEEDS, KST, RESTRICTED_TEXT, Publisher, article_element, check_text,
+                    extract, feed_entries, matches_listing, news1_text, normalize)
 
 from news.classification.sections import DEDICATED, EXTRA_FEEDS, EXTRA_LISTS, article_section, listing_label, published_time
 
@@ -112,7 +113,7 @@ def enqueue(db, site, name, now):
                      (url,publisher,title,title_key,published_at,published_at_source,
                       published_at_precision,listing_section)
                      VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (url) DO UPDATE
-                     SET next_try=now(),status='pending',attempts=0,
+                     SET next_try=now(),status='pending',error=NULL,attempts=0,processed_at=NULL,reused=NULL,
                          listing_section=EXCLUDED.listing_section
                      WHERE queue.article_id IS NULL AND queue.publisher=EXCLUDED.publisher AND (
                         (queue.status='no_section_match' AND (%s OR EXCLUDED.listing_section IS NOT NULL))
@@ -128,20 +129,41 @@ def enqueue(db, site, name, now):
     return len(entries)
 
 
-def _extract_article(data, publisher, title):
-    """Only a matching public page with no extracted text returns an empty string."""
-    # Confirm the fetched document is the headline we queued, not a login or error page.
+def _page_headline(doc, listed_title):
+    """Select a matching page headline in the same order for every collector."""
+    key = normalize(listed_title)
+    if not key:
+        return None
+    # Some feeds add a breaking-news tag. Only drop it for an exact match
+    # to the whole page headline, never from the headline we actually store.
+    plain = None
+    if listed_title.startswith("[속보]"):
+        plain = normalize(listed_title.removeprefix("[속보]"))
+        if not plain:
+            return None
+    headers = doc.xpath('//meta[@property="og:title"]/@content')
+    headers.extend(h.text_content() for h in doc.xpath('//h1'))
+    headers.extend(doc.xpath('//title/text()'))
+    for header in headers:
+        headline = " ".join(header.split())
+        candidate = normalize(headline)
+        if key in candidate or plain == candidate:
+            return headline
+    return None
+
+
+def read_page(data, publisher, listed_title):
+    """Return the page headline and body. Only '' (not None) allows browser recovery."""
     doc = fromstring(data.decode("utf8", "replace"))
-    headers = doc.xpath('//meta[@property="og:title"]/@content|//title/text()|//h1//text()')
-    key = normalize(title)
-    if publisher == "더팩트" and title.endswith(".."):
-        full = doc.xpath('//meta[@property="og:title"]/@content')
-        if full and len(key) >= 15 and normalize(full[0]).startswith(key):
-            key = normalize(full[0])
-    if not key or not any(key in normalize(h) for h in headers):
-        return None
-    if re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.I):
-        return None
+    headline = _page_headline(doc, listed_title)
+    if not headline or re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.I):
+        return None, None
+    return headline, _extract_body(data, publisher, doc)
+
+
+def _extract_body(data, publisher, doc):
+    if publisher in SCOPED_BODIES:
+        return check_text(article_element(data, publisher, doc=doc), None, direct=True)
     if publisher == "뉴스1":
         body = news1_text(data)
     else:
@@ -159,7 +181,26 @@ def _extract_article(data, publisher, title):
 
 
 def read_article(data, publisher, title):
-    return _extract_article(data, publisher, title) or None
+    return read_page(data, publisher, title)[1] or None
+
+
+def _existing_article(db, name, url, title, stamp, body):
+    # The publisher URL identifies a PUBLISHER row. A NAVER link can be reused
+    # or redirected, so verify even an already populated row before updating it.
+    prior = db.execute("""SELECT id,source,title,summary,content IS NOT NULL
+        FROM news.news_articles
+        WHERE (source='PUBLISHER' AND external_id=%s)
+           OR (source='NAVER' AND publisher=%s AND
+               (content_url=%s OR (content IS NULL AND published_at BETWEEN %s AND %s)))
+        ORDER BY id FOR UPDATE""",
+        (url, name, url, stamp-timedelta(hours=1), stamp+timedelta(hours=1))).fetchall()
+    matches = []
+    for article_id, source, old_title, summary, saved in prior:
+        if source == 'PUBLISHER':
+            return article_id, saved
+        if matches_listing(old_title, summary, title, body):
+            matches.append((article_id, saved))
+    return matches[0] if len(matches) == 1 else None
 
 
 def store_article(db, name, url, title, stamp, body, section,
@@ -167,30 +208,23 @@ def store_article(db, name, url, title, stamp, body, section,
     # Record acquisition before a row lock or another DB operation can delay storage.
     collected_at = datetime.now(KST)
     with db.transaction():
-        # Preserve existing IDs and candidate FKs when repairing a legacy listing.
-        prior = db.execute("""SELECT id,title,summary,content_url,content FROM news.news_articles
-            WHERE content_url=%s OR (publisher=%s AND source='NAVER'
-            AND published_at BETWEEN %s AND %s)""",
-            (url, name, stamp-timedelta(hours=1), stamp+timedelta(hours=1))).fetchall()
-        ids = [i for i, _, _, link, text in prior if link == url and text]
-        matches = [i for i, old, summary, _, text in prior if not text
-                   and normalize(old) == normalize(title) and check_text(body, summary)]
-        if ids:
-            article_id = min(ids)
-            db.execute("""UPDATE news.news_articles SET content=%s,
+        existing = _existing_article(db, name, url, title, stamp, body)
+        # A listing timestamp may differ from the article page. Keep the stored
+        # publication time on both the URL match and the external-ID conflict.
+        if existing:
+            article_id, reused = existing
+            db.execute("""UPDATE news.news_articles SET content=%s,content_url=%s,
                 title=CASE WHEN source='PUBLISHER' THEN %s ELSE title END,
-                published_at=CASE WHEN source='PUBLISHER' THEN %s ELSE published_at END,
                 publisher=CASE WHEN source='PUBLISHER' THEN %s ELSE publisher END,
-                published_at_source=CASE WHEN source='PUBLISHER' THEN %s ELSE published_at_source END,
-                published_at_precision=CASE WHEN source='PUBLISHER' THEN %s ELSE published_at_precision END,
-                content_checked_at=now(),content_fetched_at=%s
-                WHERE id=%s""", (body,title,stamp,name,time_source,time_precision,collected_at,article_id))
-        elif len(matches) == 1:
-            article_id = matches[0]
-            db.execute("""UPDATE news.news_articles SET content=%s, content_url=%s,
+                published_at_source=CASE WHEN source='PUBLISHER' AND published_at=%s
+                    THEN COALESCE(%s,published_at_source) ELSE published_at_source END,
+                published_at_precision=CASE WHEN source='PUBLISHER' AND published_at=%s AND %s::text IS NOT NULL
+                    THEN %s ELSE published_at_precision END,
                 content_status='saved',content_checked_at=now(),content_fetched_at=%s
-                WHERE id=%s AND content IS NULL""", (body,url,collected_at,article_id))
+                WHERE id=%s""", (body,url,title,name,stamp,time_source,stamp,time_source,time_precision,
+                                  collected_at,article_id))
         else:
+            reused = False
             metadata = dict(title=title, url=url, section=section, published_at=stamp.isoformat())
             if rendered:
                 metadata["renderer"] = "crawl4ai"
@@ -200,9 +234,7 @@ def store_article(db, name, url, title, stamp, body, section,
                  content_checked_at,content_fetched_at)
                 VALUES ('PUBLISHER',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'saved',now(),%s)
                 ON CONFLICT (source,external_id) DO UPDATE SET crawled_at=now(),
-                    title=excluded.title,publisher=excluded.publisher,published_at=excluded.published_at,
-                    published_at_source=excluded.published_at_source,
-                    published_at_precision=excluded.published_at_precision,
+                    title=excluded.title,publisher=excluded.publisher,
                     content=excluded.content,content_url=excluded.content_url,content_status='saved',
                     content_checked_at=now(),content_fetched_at=excluded.content_fetched_at RETURNING id""",
                 (url,title,name,url,stamp,Jsonb(metadata),
@@ -213,8 +245,12 @@ def store_article(db, name, url, title, stamp, body, section,
                     category=COALESCE(category,%s)
                 WHERE id=%s AND (original_category IS NULL OR category IS NULL)""",
                 (section, category_for(section), article_id))
-        db.execute("""UPDATE news.publisher_queue SET article_id=%s,status='saved',
-            attempts=attempts+1,next_try=NULL WHERE url=%s""", (article_id,url))
+        updated = db.execute("""UPDATE news.publisher_queue
+            SET processed_at=clock_timestamp(),article_id=%s,status='saved',error=NULL,reused=%s,
+                attempts=attempts+1,next_try=NULL
+            WHERE url=%s AND article_id IS NULL""", (article_id, reused, url))
+    if reused and updated.rowcount:
+        telemetry.record((name, "live"), -1)
 
 
 def recover_section(name, url, title, content, data):
@@ -256,11 +292,13 @@ def recover_categories(db, site, name, limit=4):
     return filled
 
 
-def record_failure(db, url, status, counts):
+def record_failure(db, url, status, counts, reason=None):
     counts[status] += 1
-    db.execute("""UPDATE news.publisher_queue SET status=%s,attempts=attempts+1,
-        next_try=CASE WHEN attempts < 2 THEN now()+interval '30 minutes' END
-        WHERE url=%s""", (status,url))
+    db.execute("""UPDATE news.publisher_queue SET processed_at=clock_timestamp(),status=%s,error=%s,attempts=attempts+1,
+        next_try=CASE WHEN publisher='파이낸셜뉴스' AND %s='HTTP 404'
+            THEN CASE WHEN attempts=0 THEN now()+interval '2 hours' END
+            WHEN attempts < 2 THEN now()+interval '30 minutes' END
+        WHERE url=%s""", (status,reason,reason,url))
 
 
 def retry_empty(db, site, pending, counts):
@@ -272,11 +310,11 @@ def retry_empty(db, site, pending, counts):
         if data:
             try:
                 section = article_section(render.OUTLET, url, data, hint)
-                body = read_article(data, render.OUTLET, title) if section else None
+                headline, body = read_page(data, render.OUTLET, title) if section else (None, None)
             except ERRORS:
                 body = None
             if body:
-                store_article(db, render.OUTLET, url, title, stamp, body, section, *timing, rendered=True)
+                store_article(db, render.OUTLET, url, headline, stamp, body, section, *timing, rendered=True)
                 counts["saved"] += 1
                 counts["rendered"] += 1
                 continue
@@ -285,6 +323,7 @@ def retry_empty(db, site, pending, counts):
 
 def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
     site = live_site or Publisher(FEEDS[name][0])
+    site.monitor_source = (name, "live")
     counts = Counter()
     try:
         with connect() as db:
@@ -309,7 +348,15 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
             if len(jobs) == limit:
                 counts["batch_full"] = 1
             pending = {}
+            if jobs and name == lifetag.FN:
+                lifetag.refresh(db, "live")
             for url, title, stamp, hint, *timing in jobs:
+                if name == lifetag.FN and lifetag.matches(db, title, stamp, hint):
+                    db.execute("""UPDATE news.publisher_queue SET processed_at=clock_timestamp(),status='no_section_match',
+                        error=NULL,next_try=NULL WHERE url=%s""", (url,))
+                    counts["no_section_match"] += 1
+                    continue
+                reason = None
                 try:
                     data = site.get(url)
                     section = article_section(name, url, data, hint)
@@ -317,12 +364,12 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
                         stamp, *timing = published_time(data, stamp, *timing)
                     if not section:
                         counts["no_section_match"] += 1
-                        db.execute("""UPDATE news.publisher_queue SET status='no_section_match',
+                        db.execute("""UPDATE news.publisher_queue SET processed_at=clock_timestamp(),status='no_section_match',error=NULL,
                             attempts=attempts+1,next_try=NULL WHERE url=%s""", (url,))
                         continue
-                    body = _extract_article(data, name, title)
+                    headline, body = read_page(data, name, title)
                     if body:
-                        store_article(db, name, url, title, stamp, body, section, *timing)
+                        store_article(db, name, url, headline, stamp, body, section, *timing)
                         counts["saved"] += 1
                         continue
                     if (body == "" and browser and name == render.OUTLET
@@ -331,8 +378,9 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
                         continue
                     status = "unverified"
                 except ERRORS as exc:
+                    reason = failures.code(exc)
                     status = "blocked" if site.stopped or isinstance(exc, PermissionError) else "request_error"
-                record_failure(db, url, status, counts)
+                record_failure(db, url, status, counts, reason)
                 if site.stopped:
                     break
             if pending:

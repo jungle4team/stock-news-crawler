@@ -99,6 +99,16 @@ class VersionTimeTests(DartCase):
         self.db.execute("UPDATE news.news_articles SET title='edited without fetching'")
         self.assertIsNone(self.timing()[-1][0])
 
+    def test_different_listing_stamp_cannot_replace_page_evidence(self):
+        args = self.db, "paper", "https://example.org/item", "title"
+        direct.store_article(*args, self.now, "v1", "IT", "JSON_LD", "SECOND")
+        listed = self.now + timedelta(minutes=1)
+        direct.store_article(*args, listed, "v2", "IT", "RSS", "MINUTE")
+        self.assertEqual([row[2:] for row in self.timing()], [("JSON_LD", "SECOND")] * 2)
+        self.assertEqual(
+            self.one("SELECT count(DISTINCT input->>'published_at') FROM pipeline.snapshots"), 1
+        )
+
     def test_relative_fallback_is_not_an_exact_publication_time(self):
         direct.store_article(
             self.db,
@@ -129,7 +139,7 @@ class VersionTimeTests(DartCase):
             with (
                 patch("news.direct.Publisher", return_value=site),
                 patch("news.direct.article_section", return_value="IT"),
-                patch("news.direct._extract_article", return_value="body"),
+                patch("news.direct.read_page", return_value=("Market", "body")),
             ):
                 direct.process_outlet(self.connect, "paper", drain=True)
         self.assertEqual(self.timing()[0][2:], ("RSS", "SECOND"))
@@ -162,7 +172,7 @@ class VersionTimeTests(DartCase):
         site.get.return_value = b"<html/>"
         with (
             patch("news.history.article_section", return_value="IT"),
-            patch("news.history.read_article", return_value="body"),
+            patch("news.history.read_page", return_value=("Market", "body")),
         ):
             history.article(self.db, site, "paper", 1, self.now, end, row)
         self.assertEqual(self.timing()[0][2:], ("SITEMAP", "MINUTE"))

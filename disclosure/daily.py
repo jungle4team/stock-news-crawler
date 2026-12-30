@@ -1,15 +1,16 @@
-"""One local launchd job for the fixed OpenDART backfill."""
+"""Update completed filing dates, then resume the OpenDART archive."""
 import argparse
 import os
 import plistlib
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import requests
 
 from disclosure.documents import ROOT, KST, StopDownload, api_key, run, year_before
+from disclosure.__main__ import collect_day, save_day
 from news.database import database
 
 LABEL = 'kr.jay.stock-news.dart-20261228'
@@ -34,40 +35,48 @@ def install():
     subprocess.run(['launchctl', 'bootstrap', DOMAIN, str(path)], check=True)
 
 
-def finished(db):
-    total, pending, missing = db.execute("""
-        SELECT count(*), count(*) FILTER (WHERE d.status IS NULL OR d.status='retry'),
-               count(*) FILTER (WHERE d.status='missing')
-        FROM disclosure.filings f LEFT JOIN disclosure.documents d USING (source, filing_id)
-        WHERE f.source='DART' AND receipt_date >= %s AND receipt_date < %s
-    """, (year_before(END), END)).fetchone()
-    print(datetime.now(KST), 'total', total, 'pending', pending, 'missing', missing)
-    return total >= 275865 and pending == 0
+START = year_before(END)
+DOCUMENT_LIMIT = 19000  # Leave headroom for listing pages and retries.
+
+
+def refresh_list(db, session, end, key):
+    # A completed date with zero filings is also a valid checkpoint.
+    done = {row[0] for row in db.execute("""
+        SELECT p.receipt_date FROM disclosure.crawl_progress p
+        LEFT JOIN disclosure.filings f USING (source, receipt_date)
+        WHERE p.source='DART' AND p.receipt_date >= %s AND p.receipt_date < %s
+        GROUP BY p.receipt_date,p.total_count HAVING count(f.filing_id)=p.total_count
+    """, (START, end))}
+    for offset in range((end - START).days):
+        day = START + timedelta(days=offset)
+        if day not in done:
+            filings = collect_day(session, key, day)
+            save_day(db, day, filings)
+            print(datetime.now(KST), 'filings', day, len(filings), flush=True)
 
 
 def daily():
     now = datetime.now(KST)
     today = now.date().isoformat()
-    # The first day is already covered by the one-off importer.
     if (now.date() <= END or (now.hour, now.minute) < (SCHEDULE['Hour'], SCHEDULE['Minute'])
             or (MARKER.exists() and MARKER.read_text().strip() == today)):
         print(now, 'daily: no batch due')
         return
     with database() as db, requests.Session() as session:
-        try:
-            run(db, session, END, 20000, api_key())
-        except StopDownload as exc:
-            print(datetime.now(KST), 'daily:', exc)
-            if str(exc) == 'OpenDART 020':
-                MARKER.write_text(today)
+        if not db.execute("SELECT pg_try_advisory_lock(hashtext('disclosure.daily'))").fetchone()[0]:
             return
-        complete = finished(db)
-    if complete:
-        print(datetime.now(KST), 'daily: finished, disabling', TARGET, flush=True)
-        subprocess.run(['launchctl', 'disable', TARGET], check=True)
-        subprocess.run(['launchctl', 'bootout', TARGET], check=True)
-    else:
+        key = api_key()
+        try:
+            refresh_list(db, session, now.date(), key)
+            run(db, session, now.date(), DOCUMENT_LIMIT, key, start=START,
+                prioritize_from=END, realtime_day=now.date() - timedelta(days=1))
+        except (StopDownload, RuntimeError) as exc:
+            print(datetime.now(KST), 'daily:', exc, flush=True)
+            if str(exc) in ('OpenDART 020', 'OpenDART 오류 코드 020'):
+                MARKER.write_text(today)
+            raise SystemExit(1) from None
         MARKER.write_text(today)
+        print(datetime.now(KST), 'daily: complete', flush=True)
 
 
 if __name__ == '__main__':

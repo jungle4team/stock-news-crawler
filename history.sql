@@ -62,3 +62,8 @@ WITH scans AS (
 SELECT scans.*,coalesce(saved,0) saved,first_saved,last_saved,
  coalesce(waiting,0) waiting,coalesce(existing,0) existing,coalesce(failures,0) failures
  FROM scans LEFT JOIN items USING(run_id,publisher);
+
+-- No synthetic discovery or completion timestamps for legacy rows.
+ALTER TABLE news.history_queue ADD COLUMN IF NOT EXISTS first_seen_at timestamptz;
+ALTER TABLE news.history_queue ALTER COLUMN first_seen_at SET DEFAULT clock_timestamp();
+ALTER TABLE news.history_queue ADD COLUMN IF NOT EXISTS processed_at timestamptz;

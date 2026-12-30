@@ -4,6 +4,7 @@ import argparse
 import csv
 import os
 import re
+from contextlib import suppress
 from pathlib import Path
 
 import psycopg
@@ -58,12 +59,9 @@ WHERE c.input IS NOT NULL AND NOT EXISTS (
 """
 
 
-def reconcile(reader, writer, completed, root=ROOT):
-    if completed is None:
-        raise ValueError('AI worker completion export required')
-    registered = invalid = 0
-    with reader.transaction():
-        reader.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+def _candidate_cursor(reader, completed):
+    reader.execute('BEGIN ISOLATION LEVEL REPEATABLE READ')
+    try:
         reader.execute("""CREATE TEMP TABLE completed(source text,document_id text,
                        document_version integer) ON COMMIT DROP""")
         with reader.cursor().copy('COPY completed FROM STDIN') as copy:
@@ -71,32 +69,48 @@ def reconcile(reader, writer, completed, root=ROOT):
                 copy.write_row(key)
         reader.execute('CREATE INDEX ON completed(source,document_id,document_version)')
         reader.execute('ANALYZE completed')
-        with reader.cursor('initial_documents') as rows:
-            rows.execute(CANDIDATES)
-            for src, doc, version, kind, mode, body, origin, precision, done in rows:
-                if kind == 'DISCLOSURE':
-                    try:
-                        verify(root, doc, body)
-                    except INVALID + (OSError,):
-                        invalid += 1
-                        continue
-                # Short independent commits. A live writer may already have won.
-                with writer.transaction():
-                    writer.execute(
-                        """INSERT INTO pipeline.snapshots
-                            (source,document_id,document_version,document_type,collection_mode,
-                             input,published_at_source,published_at_precision)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                        (src, doc, version, kind, mode, Jsonb(body), origin, precision),
-                    )
-                    if not done:
-                        result = writer.execute(
-                            """SELECT pipeline.enqueue(s,'BACKFILL')
-                            FROM pipeline.snapshots s WHERE source=%s AND document_id=%s
-                            AND document_version=%s AND input=%s""",
-                            (src, doc, version, Jsonb(body)),
-                        ).fetchone()
-                        registered += bool(result and result[0])
+        reader.execute('DECLARE initial_documents CURSOR WITH HOLD FOR ' + CANDIDATES)
+        # Materializing WITH HOLD can produce a second COMMIT result containing
+        # the server error. execute() checks both results, unlike transaction().
+        reader.execute('COMMIT')
+    except BaseException:
+        with suppress(psycopg.Error):
+            reader.rollback()
+        raise
+
+    # Attach only after commit releases source locks. A failed commit drops the cursor.
+    return reader.cursor('initial_documents', withhold=True)
+
+
+def reconcile(reader, writer, completed, root=ROOT):
+    if completed is None:
+        raise ValueError('AI worker completion export required')
+    registered = invalid = 0
+    with _candidate_cursor(reader, completed) as rows:
+        for src, doc, version, kind, mode, body, origin, precision, done in rows:
+            if kind == 'DISCLOSURE':
+                try:
+                    verify(root, doc, body)
+                except INVALID + (OSError,):
+                    invalid += 1
+                    continue
+            # Short independent commits. A live writer may already have won.
+            with writer.transaction():
+                writer.execute(
+                    """INSERT INTO pipeline.snapshots
+                        (source,document_id,document_version,document_type,collection_mode,
+                         input,published_at_source,published_at_precision)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                    (src, doc, version, kind, mode, Jsonb(body), origin, precision),
+                )
+                if not done:
+                    result = writer.execute(
+                        """SELECT pipeline.enqueue(s,'BACKFILL')
+                        FROM pipeline.snapshots s WHERE source=%s AND document_id=%s
+                        AND document_version=%s AND input=%s""",
+                        (src, doc, version, Jsonb(body)),
+                    ).fetchone()
+                    registered += bool(result and result[0])
     return registered, invalid
 
 
