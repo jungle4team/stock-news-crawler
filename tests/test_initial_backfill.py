@@ -99,3 +99,27 @@ class BackfillTests(DartCase):
             ORDER BY source""").fetchall(),
             [('DART', 'BACKFILL'), ('PUBLISHER', 'REALTIME')],
         )
+
+    def test_daily_event_is_preserved_and_unregistered_archive_is_backfilled(self):
+        live, path, data = self.filing('dart_correction')
+        documents.save(self.db, live, path, data, None, mode='REALTIME')
+        first = self.one('SELECT payload FROM pipeline.outbox')
+
+        # A previously collected live archive without an event or completion key.
+        prior, path, data = self.filing()
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+        self.db.execute(
+            """INSERT INTO disclosure.documents
+               (source,filing_id,status,file_path,size_bytes,sha256,collection_mode)
+               VALUES ('DART',%s,'saved',%s,%s,%s,'REALTIME')""",
+            (prior, str(path.relative_to(self.root)), len(data), hashlib.sha256(data).hexdigest()),
+        )
+
+        self.assertEqual(self.initial(), (1, 0))
+        self.assertEqual(self.initial(), (0, 0))
+        events = dict(self.db.execute('SELECT document_id,payload FROM pipeline.outbox'))
+        self.assertEqual(events[live], first)
+        self.assertEqual(events[live]['processing_mode'], 'REALTIME')
+        self.assertEqual(events[prior]['collection_mode'], 'REALTIME')
+        self.assertEqual(events[prior]['processing_mode'], 'BACKFILL')
