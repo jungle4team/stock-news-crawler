@@ -75,3 +75,27 @@ class NewsOutboxTests(PipelineCase):
             FROM pipeline.outbox""").fetchall(),
             [('NAVER', '1', None, 'REALTIME')],
         )
+
+    def test_queue_completion_and_event_commit_together(self):
+        self.db.execute(
+            """INSERT INTO news.publisher_queue(url,publisher,title,title_key,published_at,error)
+               VALUES ('https://example.org/a','일보','title','title',%s,'previous failure')""",
+            (self.now,),
+        )
+        queue = """SELECT article_id, processed_at, reused, error, attempts
+                   FROM news.publisher_queue"""
+        before = self.db.execute(queue).fetchone()
+        with self.db.transaction(force_rollback=True):
+            self.live()
+            self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 1)
+        self.assertEqual(self.db.execute(queue).fetchone(), before)
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
+
+        self.live()
+        saved = self.db.execute(queue).fetchone()
+        self.assertIsNotNone(saved[1])
+        self.assertEqual(saved[2:], (False, None, 1))
+        self.assertEqual(self.one('SELECT document_id FROM pipeline.outbox'), str(saved[0]))
+        self.live()
+        self.assertEqual(self.db.execute(queue).fetchone(), saved)
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 1)
