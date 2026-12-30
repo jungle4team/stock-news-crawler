@@ -10,6 +10,8 @@ python3 -m venv .venv
 TEST_PIPELINE=1 .venv/bin/python -m unittest -v tests.test_news_outbox
 ```
 
+macOS에서 `LANG`과 `LC_ALL`이 비어 있어 `initdb`가 실패하면 위 테스트 명령 앞에 `LC_ALL=en_US.UTF-8`을 붙인다.
+
 일반 사용자로 실행한다. PATH에 initdb와 pg_ctl이 필요하다. 테스트는 임시 디렉터리에 전용 Unix 소켓만 여는 PostgreSQL을 만들고 종료한다. Chrome 선택 테스트는 requirements-browser.txt와 Chrome을 준비한 뒤 TEST_CRAWL4AI=1로 실행한다.
 
 ## 수집기 없이 합성 기사 한 건 등록
@@ -31,7 +33,7 @@ SQL
 
 ## 저장과 조회
 
-- schema.sql의 article_saved 트리거가 direct.store_article, history.article, bodies.persist의 INSERT와 UPDATE를 처리한다. 본문이 처음 준비되면 버전 1이다. 제목, 매체, URL, 발행 시각(UTC), 본문을 비교한다. 기존 원문이 버전 도입 전에 저장됐다면 수정 직전 값을 먼저 보존한다. 수집 시각만 바뀌면 새 이벤트가 없다. 과거 수집은 기존 행을 보충할 때도 트랜잭션 안에서 BACKFILL을 지정한다.
+- schema.sql의 article_saved 트리거가 direct.store_article, history.article, bodies.persist의 INSERT와 UPDATE를 처리한다. 본문이 처음 준비되면 버전 1이다. 제목, 매체, URL, 발행 시각(UTC), 본문을 비교한다. 기존 원문이 버전 도입 전에 저장됐다면 수정 직전 값을 먼저 보존한다. 수집 시각만 바뀌면 새 이벤트가 없다. 과거 수집과 본문 복구(`--bodies-only`, `--retry-urls`)는 해당 트랜잭션에서만 `processing_mode=BACKFILL`을 지정한다. 기존 행의 `collection_mode`는 NULL을 포함해 그대로 둔다. 실시간 수집 중 처음 본문을 채우면 `REALTIME`으로 처리한다.
 
 트리거가 같은 트랜잭션에서 pipeline.snapshots와 pipeline.outbox를 함께 기록한다. 실패하면 원문 변경까지 롤백된다. collection_mode는 원래 수집 이력이고 processing_mode는 이번 작업 경로다. 이벤트의 고유 키는 출처, 문서 ID, 버전, 이벤트 종류로 구성해 최초 등록 경로를 보존한다.
 

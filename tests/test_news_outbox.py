@@ -55,10 +55,31 @@ class NewsOutboxTests(PipelineCase):
             self.db.execute("""SELECT source,collection_mode,processing_mode
             FROM pipeline.outbox ORDER BY document_id""").fetchall(),
             [
-                ('NAVER', None, 'REALTIME'),
+                ('NAVER', None, 'BACKFILL'),
                 ('NAVER', 'REALTIME', 'BACKFILL'),
                 ('PUBLISHER', 'BACKFILL', 'BACKFILL'),
             ],
+        )
+
+    def test_body_recovery_is_backfill_only_for_its_transaction(self):
+        self.live()
+        rows = self.db.execute(
+            """INSERT INTO news.news_articles
+               (source,external_id,title,publisher,url,published_at,raw_data,collection_mode)
+               SELECT 'NAVER',n::text,'old','일보','old/'||n,now()-interval '1 year','{}','REALTIME'
+               FROM generate_series(1,5) n RETURNING id,url"""
+        ).fetchall()
+        bodies.persist(self.db, [('saved', 'recovered', url, True, i) for i, url in rows])
+        self.live('revision')
+        self.assertEqual(
+            self.db.execute("""SELECT collection_mode,processing_mode,payload->>'processing_mode'
+                FROM pipeline.outbox WHERE source='NAVER'""").fetchall(),
+            [('REALTIME', 'BACKFILL', 'BACKFILL')] * 5,
+        )
+        self.assertEqual(
+            self.one("""SELECT processing_mode FROM pipeline.outbox
+                WHERE source='PUBLISHER' AND document_version=2"""),
+            'REALTIME',
         )
 
     def test_direct_first_fill(self):
