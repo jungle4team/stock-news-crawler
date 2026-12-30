@@ -10,7 +10,11 @@ python3 -m venv .venv
 TEST_PIPELINE=1 .venv/bin/python -m unittest -v tests.test_news_outbox
 ```
 
-macOS에서 `LANG`과 `LC_ALL`이 비어 있어 `initdb`가 실패하면 위 테스트 명령 앞에 `LC_ALL=en_US.UTF-8`을 붙인다.
+macOS에서 `LANG`과 `LC_ALL`이 비어 있으면 `initdb`가 성공한 뒤에도 `pg_ctl start`에서 테스트용 PostgreSQL 서버가 시작되지 않을 수 있다. 로그에 `postmaster became multithreaded during startup`이 나오면 해당 명령에만 로케일을 지정해 다시 실행한다.
+
+```sh
+LC_ALL=en_US.UTF-8 TEST_PIPELINE=1 .venv/bin/python -m unittest -v tests.test_news_outbox
+```
 
 일반 사용자로 실행한다. PATH에 initdb와 pg_ctl이 필요하다. 테스트는 임시 디렉터리에 전용 Unix 소켓만 여는 PostgreSQL을 만들고 종료한다. Chrome 선택 테스트는 requirements-browser.txt와 Chrome을 준비한 뒤 TEST_CRAWL4AI=1로 실행한다.
 
