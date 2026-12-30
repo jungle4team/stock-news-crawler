@@ -1,5 +1,6 @@
 import json
 import os
+from threading import Event
 from unittest.mock import Mock, patch
 
 from tests.pipeline_case import PipelineCase
@@ -64,13 +65,14 @@ class BatchTests(PipelineCase):
         self.assertEqual(self.pending(), [])
 
     def test_polling_resets_after_activity(self):
+        stop = Event()
         with (
-            patch.dict(os.environ, NEWS_DATABASE_URL=self.dsn, PUBLISHER_BATCH_SIZE='8'),
+            patch.dict(os.environ, NEWS_DATABASE_URL=self.dsn),
             patch.object(self.publisher, 'publish_batch', side_effect=[0, 0, 0, 0, 0, 1, 0]),
-            patch.object(self.publisher.time, 'sleep', side_effect=[None] * 5 + [KeyboardInterrupt]) as wait,
+            patch.object(stop, 'wait', side_effect=[None] * 5 + [KeyboardInterrupt]) as wait,
             self.assertRaises(KeyboardInterrupt),
         ):
-            self.publisher._publish_pending(Mock(), False)
+            self.publisher._publish_mode(Mock(), 'BACKFILL', stop, {}, 8)
         self.assertEqual([c.args[0] for c in wait.call_args_list], [0.5, 1, 2, 3, 3, 0.5])
 
     def test_bounds(self):
