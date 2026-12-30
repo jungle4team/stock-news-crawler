@@ -24,9 +24,10 @@ class DartOutboxTests(DartCase):
         self.assertTrue(path.exists())
         self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
         session = Mock()
-        recovered, error = documents.download(session, 'test', doc, path)
+        recovered, error, acquired = documents.download(session, 'test', doc, path)
         session.get.assert_not_called()
-        documents.save(self.db, doc, path, recovered, error)
+        documents.save(self.db, doc, path, recovered, error, acquired)
+        self.assertIsNone(self.one('SELECT collected_at FROM pipeline.snapshots'))
         changed = io.BytesIO()
         with zipfile.ZipFile(changed, 'w') as z:
             z.writestr(doc + '.xml', '<changed/>')
@@ -41,3 +42,4 @@ class DartOutboxTests(DartCase):
         self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 2)
         latest = self.root / self.one('SELECT file_path FROM disclosure.documents')
         self.assertEqual(latest.read_bytes(), changed.getvalue())
+        self.assertEqual(self.one('SELECT count(collected_at) FROM pipeline.snapshots'), 0)
