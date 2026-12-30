@@ -1,10 +1,73 @@
 import json
 import os
+import unittest
 from unittest.mock import Mock, patch
 
 from psycopg.types.json import Jsonb
 
 from tests.pipeline_case import PipelineCase
+
+
+@unittest.skipUnless(os.getenv('TEST_PIPELINE') == '1', 'requires publisher dependencies')
+class PublisherRetryTests(unittest.TestCase):
+    def setUp(self):
+        from pipeline import publisher
+
+        self.enterContext(
+            patch.dict(os.environ, NEWS_DATABASE_URL='test', KAFKA_BOOTSTRAP_SERVERS='test')
+        )
+        self.enterContext(patch('sys.argv', ['publisher']))
+        connect = self.enterContext(patch.object(publisher.psycopg, 'connect'))
+        self.db = connect.return_value.__enter__.return_value
+        self.factory = self.enterContext(patch.object(publisher, 'KafkaProducer'))
+        self.sleep = self.enterContext(patch.object(publisher.time, 'sleep'))
+        self.row = ('event-1', 'REALTIME', 'PUBLISHER', '42', {'event_id': 'event-1'})
+
+    def test_reuses_producer_across_lost_acks(self):
+        from kafka.errors import KafkaTimeoutError
+        from pipeline import publisher
+
+        self.db.execute.return_value.fetchone.side_effect = [self.row] * 3 + [None]
+        producer = self.factory.return_value
+        get = producer.send.return_value.get
+        get.side_effect = [KafkaTimeoutError, KafkaTimeoutError, None]
+
+        def close(timeout):
+            # During the outage close() fails in flush(), leaving the sender alive.
+            if get.call_count < 3:
+                raise KafkaTimeoutError
+
+        producer.close.side_effect = close
+        self.sleep.side_effect = [None, None, KeyboardInterrupt]
+        with self.assertRaises(KeyboardInterrupt):
+            publisher.main()
+
+        self.factory.assert_called_once()
+        self.assertEqual(self.factory.call_args.kwargs['delivery_timeout_ms'], 30000)
+        producer.close.assert_called_once()
+        self.assertEqual(producer.send.call_args_list, [producer.send.call_args] * 3)
+        self.assertEqual(get.call_count, 3)
+        get.assert_called_with(timeout=None)
+        updates = [
+            call.args[1] for call in self.db.execute.call_args_list
+            if call.args[0].startswith('UPDATE pipeline.outbox')
+        ]
+        self.assertEqual(updates, [(self.row[0],)])
+
+    def test_once_fails_even_when_close_times_out(self):
+        from kafka.errors import KafkaTimeoutError
+        from pipeline import publisher
+
+        self.db.execute.return_value.fetchone.return_value = self.row
+        producer = self.factory.return_value
+        producer.send.return_value.get.side_effect = KafkaTimeoutError
+        producer.close.side_effect = KafkaTimeoutError
+        with patch('sys.argv', ['publisher', '--once']), self.assertRaises(SystemExit) as exit_:
+            publisher.main()
+        self.assertNotIn(exit_.exception.code, (0, None))
+        self.assertEqual(self.db.execute.call_count, 1)
+        producer.close.assert_called_once()
+        self.sleep.assert_not_called()
 
 
 class PublisherTests(PipelineCase):
