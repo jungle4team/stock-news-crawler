@@ -3,7 +3,8 @@
 import argparse
 import json
 import os
-from threading import Event, Thread
+from dataclasses import dataclass
+from threading import TIMEOUT_MAX, Event, Thread
 from time import monotonic
 
 import psycopg
@@ -14,25 +15,68 @@ from psycopg.pq import TransactionStatus
 DELIVERY_TIMEOUT_S = 30
 RETRY_DELAY_S = 5
 SHUTDOWN_GRACE_S = 2
-MODES = ('REALTIME', 'BACKFILL')
-DEFAULT_BATCH = 32
-MIN_IDLE_S = 0.5
-MAX_IDLE_S = 3.0
+MAX_BATCH_SIZE = 256
 
 
-def publish_batch(db, producer, limit, mode=None):
+@dataclass(frozen=True)
+class ModeSettings:
+    batch_size: int
+    min_idle_s: float
+    max_idle_s: float
+
+
+DEFAULTS = {
+    'REALTIME': ModeSettings(batch_size=8, min_idle_s=0.5, max_idle_s=1.0),
+    'BACKFILL': ModeSettings(batch_size=32, min_idle_s=0.5, max_idle_s=3.0),
+}
+MODES = tuple(DEFAULTS)
+
+
+def _idle_seconds(name, default):
+    try:
+        seconds = float(os.environ.get(name, default))
+    except ValueError:
+        raise SystemExit(f'Invalid {name}') from None
+    if not 0 < seconds <= TIMEOUT_MAX:
+        raise SystemExit(f'{name} must be positive and within the system timeout range')
+    return seconds
+
+
+def _mode_settings(mode):
+    defaults = DEFAULTS[mode]
+    prefix = f'PUBLISHER_{mode}_'
+    name = prefix + 'BATCH_SIZE'
+    if name not in os.environ and 'PUBLISHER_BATCH_SIZE' in os.environ:
+        name = 'PUBLISHER_BATCH_SIZE'
+    try:
+        size = int(os.environ.get(name, defaults.batch_size))
+    except ValueError:
+        raise SystemExit(f'Invalid {name}') from None
+    if not 1 <= size <= MAX_BATCH_SIZE:
+        raise SystemExit(f'{name} must be between 1 and {MAX_BATCH_SIZE}')
+
+    maximum = _idle_seconds(prefix + 'MAX_IDLE_S', defaults.max_idle_s)
+    minimum = _idle_seconds(prefix + 'MIN_IDLE_S', min(defaults.min_idle_s, maximum))
+    if minimum > maximum:
+        raise SystemExit(f'{prefix}MIN_IDLE_S must not exceed {prefix}MAX_IDLE_S')
+    return ModeSettings(size, minimum, maximum)
+
+
+def publish_batch(db, producer, limit, mode):
     """Queue bounded sends while retaining the row locks until the acknowledgements."""
-    if not 1 <= limit <= 256:
-        raise ValueError('batch size must be between 1 and 256')
-    # --once still claims the oldest event across both topics.
+    if not 1 <= limit <= MAX_BATCH_SIZE:
+        raise ValueError(f'batch size must be between 1 and {MAX_BATCH_SIZE}')
+    # Only --once can claim across both topics.
+    if mode is None and limit != 1:
+        raise ValueError('a batch requires a processing mode')
     mode_filter = 'AND processing_mode = %s' if mode is not None else ''
     params = (mode, limit) if mode is not None else (limit,)
     error = None
     with db.transaction():
         rows = db.execute(
             f"""SELECT event_id,processing_mode,source,document_id,payload
-               FROM pipeline.outbox WHERE published_at IS NULL {mode_filter}
-               ORDER BY created_at,event_id LIMIT %s FOR UPDATE SKIP LOCKED""",
+                FROM pipeline.outbox WHERE published_at IS NULL {mode_filter}
+                ORDER BY created_at,event_id LIMIT %s FOR UPDATE SKIP LOCKED""",
             params,
         ).fetchall()
         pending = []
@@ -58,12 +102,15 @@ def publish_batch(db, producer, limit, mode=None):
                 error = exc
             else:
                 confirmed.append(event_id)
-        if confirmed:
-            db.execute(
-                """UPDATE pipeline.outbox SET published_at=clock_timestamp()
-                   WHERE event_id=ANY(%s::uuid[])""",
-                (confirmed,),
-            )
+        if not confirmed:
+            if error is not None:
+                raise error  # No successful sends to commit. Roll back this attempt.
+            return 0
+        db.execute(
+            """UPDATE pipeline.outbox SET published_at=clock_timestamp()
+               WHERE event_id=ANY(%s::uuid[])""",
+            (confirmed,),
+        )
     # Signal the retry delay only after the successful subset has committed.
     if error is not None:
         raise error
@@ -93,25 +140,25 @@ def _close_producer(producer, mode):
         return False
 
 
-def _publish_mode(producer, mode, stop, connections, limit):
+def _publish_mode(producer, mode, stop, connections, settings):
     # A connection attempt can't be cancelled through the registry yet.
     with psycopg.connect(
         os.environ['NEWS_DATABASE_URL'], autocommit=True, connect_timeout=3,
     ) as db:
         connections[mode] = db
         try:
-            idle = MIN_IDLE_S
+            idle = settings.min_idle_s
             while not stop.is_set():
-                if publish_batch(db, producer, limit, mode):
-                    idle = MIN_IDLE_S
+                if publish_batch(db, producer, settings.batch_size, mode):
+                    idle = settings.min_idle_s
                 else:
                     stop.wait(idle)
-                    idle = min(MAX_IDLE_S, idle * 2)
+                    idle = min(settings.max_idle_s, idle * 2)
         finally:
             connections[mode] = None
 
 
-def _run_mode(mode, stop, connections, limit):
+def _run_mode(mode, stop, connections, settings):
     # Bootstrap, send, retry and close all belong to this mode's thread.
     producer = None
     try:
@@ -120,7 +167,7 @@ def _run_mode(mode, stop, connections, limit):
                 if producer is None:
                     producer = _new_producer(mode)
                 if not stop.is_set():
-                    _publish_mode(producer, mode, stop, connections, limit)
+                    _publish_mode(producer, mode, stop, connections, settings)
             except Exception as exc:  # noqa: BLE001 - Isolate worker faults, not interrupts.
                 if stop.is_set():
                     return
@@ -149,9 +196,8 @@ def _cancel_query(db):
 
 
 def _publish_pending(stop):
-    limit = int(os.environ.get('PUBLISHER_BATCH_SIZE', DEFAULT_BATCH))
-    if not 1 <= limit <= 256:
-        raise SystemExit('PUBLISHER_BATCH_SIZE must be between 1 and 256')
+    # Validate both configurations before starting either producer.
+    settings = {mode: _mode_settings(mode) for mode in MODES}
     connections = dict.fromkeys(MODES)
     workers = []
     # Only an explicit stop or process interrupt shuts down both modes.
@@ -159,7 +205,7 @@ def _publish_pending(stop):
     try:
         for mode in MODES:
             thread = Thread(
-                target=_run_mode, args=(mode, stop, connections, limit),
+                target=_run_mode, args=(mode, stop, connections, settings[mode]),
                 name=f'publisher-{mode}', daemon=True,
             )
             thread.start()
