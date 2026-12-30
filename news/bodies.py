@@ -238,6 +238,11 @@ def check_text(text, summary, *, direct=False):
     return text.strip()
 
 
+def matches_listing(listed_title, summary, title, body):
+    """Require evidence from both the existing headline and its preview."""
+    return normalize(listed_title) == normalize(title) and check_text(body, summary) is not None
+
+
 class Publisher:
     def __init__(self, host):
         self.origin = "https://" + host

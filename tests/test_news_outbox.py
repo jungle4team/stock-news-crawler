@@ -29,28 +29,43 @@ class NewsOutboxTests(PipelineCase):
         )
         self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 3)
 
-    def test_history_and_first_bodies(self):
-        self.db.execute("""INSERT INTO news.news_articles
-            (source,external_id,title,publisher,url,published_at,raw_data,collection_mode,content_url)
-            VALUES ('NAVER','a','a','p','a',now(),'{}',NULL,NULL),
-                   ('NAVER','b','b','p','b',now(),'{}','REALTIME','b')""")
-        bodies.persist(self.db, [('saved', 'hello', 'a', True, 1)])
+    def collect_history(self, url, text):
+        end = self.now + timedelta(days=1)
+        run = self.db.execute(
+            'INSERT INTO news.history_runs(starts_at,ends_at) VALUES (%s,%s) RETURNING id',
+            (self.now, end),
+        ).fetchone()[0]
+        self.db.execute(
+            "INSERT INTO news.history_queue(run_id,publisher,url) VALUES (%s,'일보',%s)",
+            (run, url),
+        )
         site = Mock()
         site.get.return_value = b'<html></html>'
         with (
             patch('news.history.article_section', return_value='IT'),
-            patch('news.history.read_article', return_value='hello'),
+            patch('news.history.read_article', return_value=text),
         ):
-            for url in ('b', 'c'):
-                history.article(
-                    self.db,
-                    site,
-                    'SBS',
-                    1,
-                    self.now,
-                    self.now + timedelta(days=1),
-                    (url, 'title', self.now, None),
-                )
+            history.article(
+                self.db, site, '일보', run, self.now, end, (url, 'title', self.now, None)
+            )
+        return self.db.execute(
+            'SELECT status FROM news.history_queue WHERE run_id=%s AND processed_at IS NOT NULL',
+            (run,),
+        ).fetchone()[0]
+
+    def test_history_and_first_bodies(self):
+        text = '가상기업이 올해 연구개발 계획을 발표했습니다.' * 12
+        self.db.execute(
+            """INSERT INTO news.news_articles
+               (source,external_id,title,publisher,url,published_at,raw_data,
+                collection_mode,content_url,summary)
+               VALUES ('NAVER','a','a','일보','a',now(),'{}',NULL,NULL,NULL),
+                      ('NAVER','b','Title!','일보','b',now(),'{}','REALTIME','b',%s)""",
+            (text[:60],),
+        )
+        bodies.persist(self.db, [('saved', 'hello', 'a', True, 1)])
+        for url in ('b', 'c'):
+            self.assertEqual(self.collect_history(url, text), 'saved')
         self.assertEqual(
             self.db.execute("""SELECT source,collection_mode,processing_mode
             FROM pipeline.outbox ORDER BY document_id""").fetchall(),
@@ -60,6 +75,35 @@ class NewsOutboxTests(PipelineCase):
                 ('PUBLISHER', 'BACKFILL', 'BACKFILL'),
             ],
         )
+
+    def test_history_rejects_unverified_or_ambiguous_repairs(self):
+        text = '가상기업이 올해 연구개발 계획을 발표했습니다.' * 12
+        rows = [
+            ('NAVER', 'a', 'other title', text[:60], 'wrong-title'),
+            ('NAVER', 'b', 'title', '오늘의 날씨와 내일의 기온' * 5, 'wrong-summary'),
+            ('NAVER', 'c', 'title', None, 'no-summary'),
+            ('NAVER', 'd', 'title', text[:60], 'ambiguous'),
+            ('NAVER', 'e', 'title', text[:60], 'ambiguous'),
+            ('PUBLISHER', 'conflict', 'other title', text[:60], None),
+        ]
+        with self.db.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO news.news_articles
+                   (source,external_id,title,summary,content_url,publisher,url,published_at,
+                    raw_data,content_status)
+                   VALUES (%s,%s,%s,%s,%s,'일보','original',now(),'{}','unverified')""",
+                rows,
+            )
+        for url in ('wrong-title', 'wrong-summary', 'no-summary', 'ambiguous', 'conflict'):
+            with self.subTest(url=url):
+                self.assertEqual(self.collect_history(url, text), 'unverified')
+        self.assertEqual(
+            self.db.execute("""SELECT count(*), count(content), count(content_fetched_at)
+                FROM news.news_articles""").fetchone(),
+            (len(rows), 0, 0),
+        )
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.document_versions'), 0)
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
 
     def test_body_recovery_is_backfill_only_for_its_transaction(self):
         self.live()

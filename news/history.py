@@ -17,7 +17,7 @@ from lxml.html import fromstring
 from psycopg.types.json import Jsonb
 
 from news.sources.archive import SECTIONS
-from news.bodies import FEEDS, KST, Publisher, feed_entries
+from news.bodies import FEEDS, KST, Publisher, feed_entries, matches_listing
 from news.classification.categories import LEGACY_GROUP, category_for
 from news.database import database
 from news.sources.dated import DATED, rows
@@ -321,6 +321,35 @@ def metadata(data, title, stamp):
     return title,stamp
 
 
+def _store_article(db, name, url, title, stamp, body, section, run):
+    # Recheck after the fetch, under the queue transaction's row locks.
+    prior = db.execute("""SELECT id,title,summary,content IS NOT NULL FROM news.news_articles
+        WHERE content_url=%s OR (source='PUBLISHER' AND external_id=%s)
+        ORDER BY id FOR UPDATE""", (url, url)).fetchall()
+    if prior:
+        if any(saved for _, _, _, saved in prior):
+            return "existing"
+        matches = [i for i, old, summary, _ in prior if matches_listing(old, summary, title, body)]
+        if len(matches) != 1:
+            return "unverified"
+        db.execute("""UPDATE news.news_articles SET content=%s,content_url=%s,
+            content_status='saved',content_checked_at=now(),content_fetched_at=now()
+            WHERE id=%s AND content IS NULL""", (body, url, matches[0]))
+        return "saved"
+
+    raw = dict(title=title, url=url, section=section, published_at=stamp.isoformat(), history_run=run)
+    result = db.execute("""INSERT INTO news.news_articles
+        (source,external_id,publisher,title,url,published_at,raw_data,content,
+         content_url,content_status,content_checked_at,content_fetched_at,
+         original_category,category,collection_mode)
+        SELECT 'PUBLISHER',%s,%s,%s,%s,%s,%s,%s,%s,'saved',now(),now(),%s,%s,'BACKFILL'
+        WHERE NOT EXISTS(SELECT FROM news.news_articles WHERE content_url=%s)
+        ON CONFLICT (source,external_id) DO NOTHING""",
+        (url, name, title, url, stamp, Jsonb(raw), body, url,
+         None if section == LEGACY_GROUP else section, category_for(section), url))
+    return "saved" if result.rowcount else "existing"
+
+
 def article(db,site,name,run,start,end,row):
     url,title,stamp,hint=row
     exists=db.execute("SELECT 1 FROM news.news_articles WHERE content_url=%s AND content IS NOT NULL LIMIT 1",(url,)).fetchone()
@@ -348,25 +377,7 @@ def article(db,site,name,run,start,end,row):
         with db.transaction():
             if status=="saved":
                 db.execute("SET LOCAL pipeline.processing_mode='BACKFILL'")
-                filled=db.execute("""UPDATE news.news_articles SET content=%s,content_status='saved',
-                    content_checked_at=now(),content_fetched_at=now()
-                    WHERE id=(SELECT min(id) FROM news.news_articles WHERE content_url=%s)
-                      AND content IS NULL""",(body,url))
-                result=filled if filled.rowcount else db.execute("""INSERT INTO news.news_articles
-                    (source,external_id,publisher,title,url,published_at,raw_data,content,
-                     content_url,content_status,content_checked_at,content_fetched_at,
-                     original_category,category,collection_mode)
-                    SELECT 'PUBLISHER',%s,%s,%s,%s,%s,%s,%s,%s,'saved',now(),now(),%s,%s,'BACKFILL'
-                    WHERE NOT EXISTS(SELECT FROM news.news_articles WHERE content_url=%s)
-                    ON CONFLICT (source,external_id) DO UPDATE SET content=excluded.content,
-                        content_url=excluded.content_url,content_status='saved',
-                        content_checked_at=now(),content_fetched_at=now()
-                    WHERE news.news_articles.content IS NULL""",
-                    (url,name,title,url,stamp,Jsonb(dict(title=title,url=url,section=section,
-                     published_at=stamp.isoformat(),history_run=run)),body,url,
-                     None if section==LEGACY_GROUP else section,category_for(section),url))
-                if not result.rowcount:
-                    status="existing"
+                status = _store_article(db, name, url, title, stamp, body, section, run)
             db.execute("""UPDATE news.history_queue SET processed_at=clock_timestamp(),status=%s,stamp=%s,error=NULL
                 WHERE run_id=%s AND url=%s AND status='pending'""",(status,stamp,run,url))
     except PermissionError as exc:

@@ -17,7 +17,7 @@ from news.classification.categories import category_for, LEGACY_GROUP
 from news.sources.dated import DATED, dated_entries
 from news.sources.archive import SECTIONS, headlines
 from news.bodies import (ARTICLE_PATHS, SCOPED_BODIES, FEEDS, KST, RESTRICTED_TEXT, Publisher, article_element, check_text,
-                    extract, feed_entries, news1_text, normalize)
+                    extract, feed_entries, matches_listing, news1_text, normalize)
 
 from news.classification.sections import DEDICATED, EXTRA_FEEDS, EXTRA_LISTS, article_section, listing_label, published_time
 
@@ -168,7 +168,7 @@ def store_article(db, name, url, title, stamp, body, section, *, rendered=False)
             (url, name, stamp-timedelta(hours=1), stamp+timedelta(hours=1))).fetchall()
         ids = [i for i, _, _, link, text in prior if link == url and text]
         matches = [i for i, old, summary, _, text in prior if not text
-                   and normalize(old) == normalize(title) and check_text(body, summary)]
+                   and matches_listing(old, summary, title, body)]
         if ids:
             article_id = min(ids)
             db.execute("""UPDATE news.news_articles SET content=%s,
