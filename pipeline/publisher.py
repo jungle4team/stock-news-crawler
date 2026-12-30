@@ -4,19 +4,28 @@ import argparse
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Event
 
 import psycopg
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
 
 DELIVERY_TIMEOUT_S = 30
+RETRY_DELAY_S = 5
+MODES = ('REALTIME', 'BACKFILL')
 
 
-def publish_one(db, producer):
+def publish_one(db, producer, mode=None):
+    # --once still claims the oldest event across both topics.
+    mode_filter = 'AND processing_mode = %s' if mode is not None else ''
     with db.transaction():
-        row = db.execute("""SELECT event_id,processing_mode,source,document_id,payload
-            FROM pipeline.outbox WHERE published_at IS NULL
-            ORDER BY created_at,event_id LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+        row = db.execute(
+            f"""SELECT event_id,processing_mode,source,document_id,payload
+                FROM pipeline.outbox WHERE published_at IS NULL {mode_filter}
+                ORDER BY created_at,event_id LIMIT 1 FOR UPDATE SKIP LOCKED""",
+            (mode,) if mode is not None else (),
+        ).fetchone()
         if row is None:
             return False
         event_id, route, source, doc, payload = row
@@ -34,44 +43,57 @@ def publish_one(db, producer):
     return True
 
 
-def _publish_pending(producer, once):
-    with psycopg.connect(os.environ['NEWS_DATABASE_URL'], autocommit=True) as db:
-        while True:
-            sent = publish_one(db, producer)
-            if once:
-                return
-            if not sent:
-                time.sleep(1)
+def _publish_mode(producer, mode, stop):
+    # Never share a transaction or retry timer across topics.
+    while not stop.is_set():
+        try:
+            with psycopg.connect(os.environ['NEWS_DATABASE_URL'], autocommit=True) as db:
+                while not stop.is_set():
+                    if not publish_one(db, producer, mode):
+                        stop.wait(1)
+        except (KafkaError, psycopg.OperationalError) as exc:
+            print(mode, type(exc).__name__, f'retrying in {RETRY_DELAY_S}s', flush=True)
+            stop.wait(RETRY_DELAY_S)
+
+
+def _publish_pending(producer, stop):
+    with ThreadPoolExecutor(max_workers=len(MODES)) as pool:
+        try:
+            workers = [pool.submit(_publish_mode, producer, mode, stop) for mode in MODES]
+            # Propagate unexpected worker failures instead of silently losing a topic.
+            next(as_completed(workers)).result()
+        finally:
+            stop.set()
 
 
 def run(once):
-    producer = None
+    while True:
+        try:
+            producer = KafkaProducer(
+                bootstrap_servers=os.environ['KAFKA_BOOTSTRAP_SERVERS'].split(','),
+                acks='all',
+                max_block_ms=10000,
+                delivery_timeout_ms=DELIVERY_TIMEOUT_S * 1000,
+            )
+            break
+        except KafkaError as exc:
+            if once:
+                raise
+            print(type(exc).__name__, f'retrying in {RETRY_DELAY_S}s', flush=True)
+            time.sleep(RETRY_DELAY_S)
     try:
-        while True:
-            try:
-                if producer is None:
-                    producer = KafkaProducer(
-                        bootstrap_servers=os.environ['KAFKA_BOOTSTRAP_SERVERS'].split(','),
-                        acks='all',
-                        max_block_ms=10000,
-                        delivery_timeout_ms=DELIVERY_TIMEOUT_S * 1000,
-                    )
-                return _publish_pending(producer, once)
-            except (KafkaError, psycopg.OperationalError) as exc:
-                if once:
-                    raise
-                print(type(exc).__name__, 'retrying in 5s', flush=True)
-                time.sleep(5)
+        if once:
+            with psycopg.connect(os.environ['NEWS_DATABASE_URL'], autocommit=True) as db:
+                publish_one(db, producer)
+        else:
+            _publish_pending(producer, Event())
     finally:
-        if producer is not None:
-            # An interrupt can arrive while a delivery is still in progress.
-            try:
-                producer.close(timeout=DELIVERY_TIMEOUT_S + 5)
-            except KafkaError as exc:
-                if once:
-                    raise
-                # The continuous loop only exits on an exception. Preserve it.
-                print(type(exc).__name__, 'closing producer', flush=True)
+        try:
+            producer.close(timeout=DELIVERY_TIMEOUT_S + 5)
+        except KafkaError as exc:
+            if once:
+                raise
+            print(type(exc).__name__, 'closing producer', flush=True)
 
 
 def main():
