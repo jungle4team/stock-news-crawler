@@ -4,15 +4,17 @@ import argparse
 import json
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Event
+from concurrent.futures import Future, as_completed, wait
+from threading import Event, Thread
 
 import psycopg
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
+from psycopg.pq import TransactionStatus
 
 DELIVERY_TIMEOUT_S = 30
 RETRY_DELAY_S = 5
+SHUTDOWN_GRACE_S = 2
 MODES = ('REALTIME', 'BACKFILL')
 
 
@@ -43,27 +45,66 @@ def publish_one(db, producer, mode=None):
     return True
 
 
-def _publish_mode(producer, mode, stop):
+def _publish_mode(producer, mode, stop, connections):
     # Never share a transaction or retry timer across topics.
     while not stop.is_set():
         try:
-            with psycopg.connect(os.environ['NEWS_DATABASE_URL'], autocommit=True) as db:
+            # A connection attempt can't be cancelled through the registry yet.
+            with psycopg.connect(
+                os.environ['NEWS_DATABASE_URL'], autocommit=True, connect_timeout=3,
+            ) as db:
+                connections[mode] = db
                 while not stop.is_set():
                     if not publish_one(db, producer, mode):
                         stop.wait(1)
         except (KafkaError, psycopg.OperationalError) as exc:
+            if stop.is_set():
+                return
             print(mode, type(exc).__name__, f'retrying in {RETRY_DELAY_S}s', flush=True)
             stop.wait(RETRY_DELAY_S)
+        finally:
+            connections[mode] = None
+
+
+def _cancel_query(db):
+    # Cancellation is best effort. Even a successful request may get no response.
+    for _ in range(2):
+        if db.info.transaction_status != TransactionStatus.ACTIVE:
+            return
+        try:
+            db.cancel_safe(timeout=1)
+            return
+        except psycopg.OperationalError:
+            continue
 
 
 def _publish_pending(producer, stop):
-    with ThreadPoolExecutor(max_workers=len(MODES)) as pool:
+    connections = dict.fromkeys(MODES)
+    workers = {mode: Future() for mode in MODES}
+
+    def work(mode):
         try:
-            workers = [pool.submit(_publish_mode, producer, mode, stop) for mode in MODES]
-            # Propagate unexpected worker failures instead of silently losing a topic.
-            next(as_completed(workers)).result()
-        finally:
+            _publish_mode(producer, mode, stop, connections)
+        except BaseException as exc:
+            workers[mode].set_exception(exc)
+        else:
+            workers[mode].set_result(None)
+
+    # ThreadPoolExecutor joins its workers again at interpreter exit, even after
+    # shutdown(wait=False). A stalled backend must not keep the CLI alive.
+    try:
+        for mode in MODES:
+            Thread(target=work, args=(mode,), daemon=True).start()
+        next(as_completed(workers.values())).result()
+    finally:
+        if not stop.is_set():
             stop.set()
+            # The cancel request itself can block. Give all workers one shared
+            # grace period, then let process exit roll back any open transactions.
+            for db in connections.values():
+                if db is not None:
+                    Thread(target=_cancel_query, args=(db,), daemon=True).start()
+        wait(workers.values(), timeout=SHUTDOWN_GRACE_S)
 
 
 def run(once):
@@ -89,7 +130,8 @@ def run(once):
             _publish_pending(producer, Event())
     finally:
         try:
-            producer.close(timeout=DELIVERY_TIMEOUT_S + 5)
+            # Don't start another delivery wait after the shared shutdown grace.
+            producer.close(timeout=DELIVERY_TIMEOUT_S + 5 if once else 0)
         except KafkaError as exc:
             if once:
                 raise

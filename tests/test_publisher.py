@@ -1,14 +1,64 @@
 import json
 import os
+import signal
+import subprocess
+import sys
+import time
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from queue import Queue
 from threading import Event
 from unittest.mock import Mock, patch
 
+import psycopg
 from psycopg.types.json import Jsonb
 
 from tests.pipeline_case import PipelineCase
+
+
+@contextmanager
+def _handle_sigint():
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _run_publisher_child():
+    from pipeline import publisher
+
+    with _handle_sigint(), patch.object(publisher, 'KafkaProducer'):
+        publisher.run(False)
+
+
+def _run_unresponsive_db_child(fail_peer):
+    from pipeline import publisher
+
+    blocked = Event()
+
+    def execute(sql, params):
+        if params == ('REALTIME',):
+            blocked.set()
+        else:
+            blocked.wait()
+            if fail_peer:
+                raise RuntimeError('peer failed')
+            os.kill(os.getpid(), signal.SIGINT)
+        # A stopped backend never returns a result, even after a successful cancel.
+        Event().wait()
+
+    with patch.object(publisher.psycopg, 'connect') as connect:
+        db = connect.return_value.__enter__.return_value
+        db.execute.side_effect = execute
+        db.info.transaction_status = psycopg.pq.TransactionStatus.ACTIVE
+        if fail_peer:
+            # The cancellation request can also stall before it reaches the server.
+            db.cancel_safe.side_effect = lambda timeout: Event().wait()
+        else:
+            db.cancel_safe.return_value = None
+        _run_publisher_child()
 
 
 @unittest.skipUnless(os.getenv('TEST_PIPELINE') == '1', 'requires publisher dependencies')
@@ -59,18 +109,99 @@ class PublisherRetryTests(unittest.TestCase):
         self.assertEqual(producer.send.call_args_list, [producer.send.call_args] * 3)
         self.assertEqual(get.call_count, 3)
         get.assert_called_with(timeout=None)
+        claims = [
+            call.args[1] for call in self.db.execute.call_args_list
+            if call.args[0].startswith('SELECT event_id')
+        ]
+        self.assertEqual(claims, [('REALTIME',)] * 4)
         updates = [
             call.args[1] for call in self.db.execute.call_args_list
             if call.args[0].startswith('UPDATE pipeline.outbox')
         ]
         self.assertEqual(updates, [(self.row[0],)])
 
+    def test_sigint_during_delivery_does_not_wait_again_on_close(self):
+        from kafka.errors import KafkaTimeoutError
+
+        from pipeline import publisher
+
+        stop, sending = Event(), Event()
+        self.db.execute.return_value.fetchone.return_value = self.row
+        producer = self.factory.return_value
+
+        def await_delivery(timeout):
+            sending.set()
+            self.assertTrue(stop.wait(2))
+            # Simulate the batch expiring after using its entire delivery budget.
+            raise KafkaTimeoutError
+
+        def interrupt(workers):
+            self.assertTrue(sending.wait(2))
+            signal.raise_signal(signal.SIGINT)
+
+        producer.send.return_value.get.side_effect = await_delivery
+        previous = signal.getsignal(signal.SIGINT)
+        with (
+            _handle_sigint(),
+            patch.object(publisher, 'MODES', ('REALTIME',)),
+            patch.object(publisher, 'Event', return_value=stop),
+            patch.object(publisher, 'as_completed', interrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            publisher.run(False)
+
+        self.assertEqual(signal.getsignal(signal.SIGINT), previous)
+        producer.close.assert_called_once_with(timeout=0)
+        self.db.execute.assert_called_once()
+        exit_args = self.db.transaction.return_value.__exit__.call_args.args
+        self.assertIs(exit_args[0], KafkaTimeoutError)
+
+    def test_unresponsive_db_cannot_hold_process_open(self):
+        # A function returning is insufficient if interpreter shutdown joins the worker.
+        for fail_peer, error in [(False, 'KeyboardInterrupt'), (True, 'RuntimeError: peer failed')]:
+            with self.subTest(error=error):
+                command = (
+                    'from tests.test_publisher import _run_unresponsive_db_child\n'
+                    f'_run_unresponsive_db_child({fail_peer})'
+                )
+                child = subprocess.run(
+                    [sys.executable, '-c', command], capture_output=True, text=True, timeout=5,
+                )
+                self.assertNotEqual(child.returncode, 0)
+                self.assertTrue(child.stderr.rstrip().endswith(error), child.stderr)
+
+    def test_unexpected_worker_failure_cancels_blocked_query(self):
+        from pipeline import publisher
+
+        blocked, cancelled = Event(), Event()
+
+        def execute(sql, params):
+            if params == ('BACKFILL',):
+                self.assertTrue(blocked.wait(2))
+                raise RuntimeError('worker failed')
+            blocked.set()
+            self.assertTrue(cancelled.wait(2))
+            raise psycopg.errors.QueryCanceled()
+
+        def cancel_safe(timeout):
+            if self.db.cancel_safe.call_count == 1:
+                raise psycopg.errors.CancellationTimeout()
+            cancelled.set()
+
+        self.db.execute.side_effect = execute
+        self.db.info.transaction_status = psycopg.pq.TransactionStatus.ACTIVE
+        self.db.cancel_safe.side_effect = cancel_safe
+        with self.assertRaisesRegex(RuntimeError, 'worker failed'):
+            publisher.run(False)
+        self.assertTrue(cancelled.is_set())
+        self.factory.return_value.send.assert_not_called()
+
     def test_unexpected_worker_failure_stops_peer_before_producer_close(self):
         from pipeline import publisher
 
         started, stopped = Event(), Event()
 
-        def work(producer, mode, stop):
+        def work(producer, mode, stop, connections=None):
             if mode == 'BACKFILL':
                 self.assertTrue(started.wait(5))
                 raise RuntimeError('worker failed')
@@ -111,12 +242,43 @@ class PublisherTests(PipelineCase):
         )
         self.assert_sample('news_initial')
 
+    def test_sigint_exits_while_outbox_stays_locked(self):
+        self.live()
+        with self.db.transaction():
+            self.db.execute('LOCK TABLE pipeline.outbox IN ACCESS EXCLUSIVE MODE')
+            command = 'from tests.test_publisher import _run_publisher_child\n_run_publisher_child()'
+            env = dict(os.environ, NEWS_DATABASE_URL=self.dsn, KAFKA_BOOTSTRAP_SERVERS='test')
+            with subprocess.Popen(
+                [sys.executable, '-c', command], env=env, stderr=subprocess.PIPE, text=True,
+            ) as child:
+                try:
+                    deadline = time.monotonic() + 5
+                    while self.one(
+                        "SELECT count(*) FROM pg_locks WHERE NOT granted "
+                        "AND relation='pipeline.outbox'::regclass"
+                    ) < 2:
+                        self.assertIsNone(child.poll())
+                        self.assertLess(time.monotonic(), deadline, 'workers never blocked')
+                        time.sleep(0.01)
+                    child.send_signal(signal.SIGINT)
+                    _, stderr = child.communicate(timeout=5)
+                    self.assertIn('KeyboardInterrupt', stderr)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        self.assertIsNone(self.one('SELECT published_at FROM pipeline.outbox'))
+
     def test_backfill_outage_and_recovery_with_realtime_traffic(self):
         from kafka.errors import KafkaTimeoutError
 
         from pipeline import publisher
 
         self.enqueue_initial()
+        # With an unfiltered SKIP LOCKED query both workers would claim backfill.
+        self.db.execute(
+            "SELECT pipeline.capture('PUBLISHER','103','REALTIME',%s,'BACKFILL')",
+            (Jsonb(self.samples['news_initial']['request']['input']),),
+        )
         self.live('one')
         backfill, live = Queue(), Queue()
 
@@ -141,7 +303,8 @@ class PublisherTests(PipelineCase):
                 key, value, lost = backfill.get(timeout=5)
                 self.assertEqual(key, self.samples['news_initial']['key'].encode())
                 self.assertEqual(json.loads(value), self.one(
-                    "SELECT payload FROM pipeline.outbox WHERE processing_mode='BACKFILL'"
+                    "SELECT payload FROM pipeline.outbox "
+                    "WHERE processing_mode='BACKFILL' AND document_id='102'"
                 ))
                 self.live('two')
                 live.get(timeout=5).set_result(None)
@@ -163,11 +326,14 @@ class PublisherTests(PipelineCase):
                 ))
                 self.assertEqual(counts, {'REALTIME': 2, 'BACKFILL': 0})
                 recovered.set_result(None)
+                next_key, _, next_ack = backfill.get(timeout=5)
+                self.assertEqual(next_key, b'PUBLISHER:103')
+                next_ack.set_result(None)
                 third.set_result(None)
             finally:
                 stop.set()
             worker.result(timeout=5)
-        self.assertEqual(self.one('SELECT count(published_at) FROM pipeline.outbox'), 4)
+        self.assertEqual(self.one('SELECT count(published_at) FROM pipeline.outbox'), 5)
 
     def test_concurrent_publishers_skip_inflight_event(self):
         from pipeline.publisher import publish_one
