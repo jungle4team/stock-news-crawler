@@ -125,6 +125,10 @@ psql -X -1 -v ON_ERROR_STOP=1 "${NEWS_DATABASE_URL:-postgresql://localhost:5432/
 
 [뉴스 저장과 AI 워커 조회](docs/outbox.md)에서 스키마 적용과 합성 기사 등록을 확인할 수 있다.
 
+## Kafka 발행기
+
+[독립 프로세스 실행과 발행 상태 조회](docs/publisher.md)를 참고한다. 수집기에는 Kafka 연결이 필요 없다.
+
 ## 실시간 수집 옵션
 
 기본 실행은 한 번 조회하고 종료한다. `--watch`는 59개 매체를 계속 조회하며 지정한 단일 피드만 더 자주 확인한다. 기존 5분 예약과 상시 실행은 같은 잠금을 사용한다. 상시 실행을 끝내려면 Ctrl+C를 누른다.
