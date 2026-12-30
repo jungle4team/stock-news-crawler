@@ -34,14 +34,18 @@ def completed_keys(stream):
 
 CANDIDATES = """
 WITH candidates AS (
-    SELECT * FROM pipeline.snapshots
+    SELECT source,document_id,document_version,document_type,collection_mode,input,
+           published_at_source,published_at_precision
+    FROM pipeline.snapshots
     UNION ALL
-    SELECT a.source,a.id::text,1,'NEWS',a.collection_mode,pipeline.news_input(a)
+    SELECT a.source,a.id::text,1,'NEWS',a.collection_mode,pipeline.news_input(a),
+           a.published_at_source,a.published_at_precision
     FROM news.news_articles a
     WHERE NOT EXISTS (SELECT FROM pipeline.snapshots s
                       WHERE s.source=a.source AND s.document_id=a.id::text)
     UNION ALL
-    SELECT 'DART',d.filing_id,1,'DISCLOSURE',d.collection_mode,d.input
+    SELECT 'DART',d.filing_id,1,'DISCLOSURE',d.collection_mode,d.input,
+           d.published_at_source,d.published_at_precision
     FROM disclosure.archive_candidates d
     WHERE NOT EXISTS (SELECT FROM pipeline.snapshots s
                       WHERE s.source='DART' AND s.document_id=d.filing_id)
@@ -69,7 +73,7 @@ def reconcile(reader, writer, completed, root=ROOT):
         reader.execute('ANALYZE completed')
         with reader.cursor('initial_documents') as rows:
             rows.execute(CANDIDATES)
-            for src, doc, version, kind, mode, body, done in rows:
+            for src, doc, version, kind, mode, body, origin, precision, done in rows:
                 if kind == 'DISCLOSURE':
                     try:
                         verify(root, doc, body)
@@ -80,8 +84,10 @@ def reconcile(reader, writer, completed, root=ROOT):
                 with writer.transaction():
                     writer.execute(
                         """INSERT INTO pipeline.snapshots
-                        VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                        (src, doc, version, kind, mode, Jsonb(body)),
+                            (source,document_id,document_version,document_type,collection_mode,
+                             input,published_at_source,published_at_precision)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                        (src, doc, version, kind, mode, Jsonb(body), origin, precision),
                     )
                     if not done:
                         result = writer.execute(

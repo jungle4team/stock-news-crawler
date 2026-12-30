@@ -98,6 +98,12 @@ ORDER BY content_url, id;
 
 -- Preserve publisher desk evidence between discovery and delayed extraction.
 ALTER TABLE news.publisher_queue ADD COLUMN IF NOT EXISTS listing_section text;
+ALTER TABLE news.publisher_queue
+    ADD COLUMN IF NOT EXISTS published_at_source text,
+    ADD COLUMN IF NOT EXISTS published_at_precision text;
+ALTER TABLE news.news_articles
+    ADD COLUMN IF NOT EXISTS published_at_source text,
+    ADD COLUMN IF NOT EXISTS published_at_precision text;
 -- Leave older rows unknown. A migration timestamp is not a discovery timestamp.
 ALTER TABLE news.publisher_queue ADD COLUMN IF NOT EXISTS first_seen_at timestamptz;
 ALTER TABLE news.publisher_queue ALTER COLUMN first_seen_at SET DEFAULT clock_timestamp();
@@ -116,11 +122,23 @@ CREATE TABLE IF NOT EXISTS pipeline.snapshots (
     input jsonb NOT NULL,
     PRIMARY KEY (source, document_id, document_version)
 );
+-- A migration is not an observation. Leave pre-existing rows undated.
+ALTER TABLE pipeline.snapshots
+    ADD COLUMN IF NOT EXISTS collected_at timestamptz,
+    ADD COLUMN IF NOT EXISTS snapshot_created_at timestamptz,
+    ADD COLUMN IF NOT EXISTS published_at_source text,
+    ADD COLUMN IF NOT EXISTS published_at_precision text
+        CHECK (published_at_precision IN ('DAY','MINUTE','SECOND','ESTIMATED'));
+ALTER TABLE pipeline.snapshots ALTER COLUMN snapshot_created_at SET DEFAULT clock_timestamp();
+
+-- Keep the six-column v1 interface independent of collection metadata.
 CREATE OR REPLACE VIEW pipeline.document_versions AS
 SELECT source, document_id, document_version, document_type, collection_mode, input
 FROM pipeline.snapshots
 -- Keep the view non-updatable while allowing indexed lookup by all three keys.
-UNION ALL SELECT * FROM pipeline.snapshots WHERE false;
+UNION ALL
+SELECT source, document_id, document_version, document_type, collection_mode, input
+FROM pipeline.snapshots WHERE false;
 
 CREATE TABLE IF NOT EXISTS pipeline.outbox (
     event_id uuid PRIMARY KEY,
@@ -167,7 +185,9 @@ END $$;
 
 -- Live writers hold the source row lock. A NULL route seeds a legacy snapshot
 -- without authorizing a job. Only reconciliation may enqueue that snapshot.
-CREATE OR REPLACE FUNCTION pipeline.capture(src text, doc text, mode text, body jsonb, route text)
+CREATE OR REPLACE FUNCTION pipeline.capture(
+    src text, doc text, mode text, body jsonb, route text,
+    acquired timestamptz, time_source text, time_precision text)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     v pipeline.snapshots;
@@ -175,9 +195,13 @@ BEGIN
     SELECT * INTO v FROM pipeline.snapshots
     WHERE source=src AND document_id=doc ORDER BY document_version DESC LIMIT 1;
     IF FOUND AND (route IS NULL OR v.input=body) THEN RETURN; END IF;
-    INSERT INTO pipeline.snapshots VALUES (
+    INSERT INTO pipeline.snapshots
+        (source,document_id,document_version,document_type,collection_mode,input,
+         collected_at,published_at_source,published_at_precision)
+    VALUES (
         src, doc, coalesce(v.document_version,0)+1,
-        CASE WHEN src='DART' THEN 'DISCLOSURE' ELSE 'NEWS' END, mode, body)
+        CASE WHEN src='DART' THEN 'DISCLOSURE' ELSE 'NEWS' END, mode, body,
+        acquired, time_source, time_precision)
     ON CONFLICT DO NOTHING RETURNING * INTO v;
     IF NOT FOUND THEN
         -- A concurrent initial import can only seed the same legacy v1.
@@ -186,6 +210,12 @@ BEGIN
     END IF;
     IF route IS NOT NULL THEN PERFORM pipeline.enqueue(v,route); END IF;
 END $$;
+
+-- Keep the original entry point for callers without acquisition evidence.
+CREATE OR REPLACE FUNCTION pipeline.capture(src text, doc text, mode text, body jsonb, route text)
+RETURNS void LANGUAGE sql AS $$
+    SELECT pipeline.capture(src, doc, mode, body, route, NULL, NULL, NULL)
+$$;
 
 CREATE OR REPLACE FUNCTION pipeline.news_input(a news.news_articles)
 RETURNS jsonb LANGUAGE sql STABLE AS $$
@@ -199,11 +229,17 @@ CREATE OR REPLACE FUNCTION pipeline.article_saved() RETURNS trigger LANGUAGE plp
 DECLARE
     body jsonb;
     route text := 'REALTIME';
+    acquired timestamptz := NEW.content_fetched_at;
 BEGIN
     IF TG_OP='UPDATE' THEN
         body := pipeline.news_input(OLD);
         IF body IS NOT NULL THEN
-            PERFORM pipeline.capture(OLD.source,OLD.id::text,OLD.collection_mode,body,NULL);
+            PERFORM pipeline.capture(OLD.source,OLD.id::text,OLD.collection_mode,body,NULL,
+                                     NULL,OLD.published_at_source,OLD.published_at_precision);
+        END IF;
+        -- An edit without a fresh fetch must not inherit the previous version's time.
+        IF NEW.content_fetched_at IS NOT DISTINCT FROM OLD.content_fetched_at THEN
+            acquired := NULL;
         END IF;
         route := coalesce(nullif(current_setting('pipeline.processing_mode',true),''),'REALTIME');
     ELSIF NEW.collection_mode='BACKFILL' THEN
@@ -211,7 +247,8 @@ BEGIN
     END IF;
     body := pipeline.news_input(NEW);
     IF body IS NOT NULL THEN
-        PERFORM pipeline.capture(NEW.source,NEW.id::text,NEW.collection_mode,body,route);
+        PERFORM pipeline.capture(NEW.source,NEW.id::text,NEW.collection_mode,body,route,
+                                 acquired,NEW.published_at_source,NEW.published_at_precision);
     END IF;
     RETURN NULL;
 END $$;

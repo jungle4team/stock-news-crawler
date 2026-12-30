@@ -31,6 +31,8 @@ class BackfillTests(DartCase):
         self.assertEqual(self.initial(), (0, 0))
         self.assert_sample('news_initial')
         self.assert_sample('dart_correction')
+        self.assertEqual(self.one('SELECT count(collected_at) FROM pipeline.snapshots'), 0)
+        self.assertEqual(self.one('SELECT count(snapshot_created_at) FROM pipeline.snapshots'), 2)
 
     def test_archive_readiness(self):
         doc, path, data = self.filing()

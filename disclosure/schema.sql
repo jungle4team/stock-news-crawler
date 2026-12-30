@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS disclosure.filings (
     raw_data jsonb NOT NULL,
     PRIMARY KEY (source, filing_id)
 );
+-- DART listing dates alone do not establish a publication time.
+ALTER TABLE disclosure.filings
+    ADD COLUMN IF NOT EXISTS published_at_source text,
+    ADD COLUMN IF NOT EXISTS published_at_precision text;
 CREATE INDEX IF NOT EXISTS filings_date ON disclosure.filings (source, receipt_date);
 CREATE INDEX IF NOT EXISTS filings_company ON disclosure.filings (corp_code, receipt_date);
 

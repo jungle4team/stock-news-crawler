@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS news.history_queue (
     error text,
     PRIMARY KEY(run_id,url)
 );
+ALTER TABLE news.history_queue
+    ADD COLUMN IF NOT EXISTS published_at_source text,
+    ADD COLUMN IF NOT EXISTS published_at_precision text;
 CREATE INDEX IF NOT EXISTS history_pending ON news.history_queue(run_id,publisher,next_try)
     WHERE status='pending';
 CREATE INDEX IF NOT EXISTS crawl_pending ON news.crawl_progress(run_id,publisher,next_try)
