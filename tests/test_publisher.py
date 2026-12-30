@@ -80,3 +80,25 @@ class PublisherTests(PipelineCase):
             self.assertEqual(producer.call_args.kwargs['acks'], 'all')
             producer.return_value.send.return_value.get.assert_called_once()
         self.assertEqual(self.one('SELECT count(published_at) FROM pipeline.outbox'), 1)
+
+    def test_dart_route_is_independent_of_collection_history(self):
+        from pipeline.publisher import publish_one
+
+        producer = Mock()
+        for name, mode in [('dart_correction', 'REALTIME'), ('dart_original', 'BACKFILL')]:
+            case = self.samples[name]
+            doc = case['collected']['raw_ref']['document_id']
+            # Both archives were collected live. An initial import uses the backfill topic.
+            self.db.execute(
+                "SELECT pipeline.capture('DART', %s, 'REALTIME', %s, %s)",
+                (doc, Jsonb(case['request']['input']), mode),
+            )
+            self.assertTrue(publish_one(self.db, producer))
+            call = producer.send.call_args
+            self.assertEqual(call.args[0], 'documents.collected.' + mode.lower())
+            self.assertEqual(call.kwargs['key'], case['key'].encode())
+            payload = json.loads(call.kwargs['value'])
+            self.validator.validate(payload)
+            self.assertEqual(payload['collection_mode'], 'REALTIME')
+            self.assertEqual(payload['processing_mode'], mode)
+        self.assertFalse(publish_one(self.db, producer))
