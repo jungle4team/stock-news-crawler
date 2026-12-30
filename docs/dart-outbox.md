@@ -12,15 +12,11 @@ TEST_PIPELINE=1 .venv/bin/python -m unittest -v tests.test_dart_outbox
 
 | 최초 수집 경로 | 최초 저장 시 collection_mode | Outbox processing_mode |
 | --- | --- | --- |
-| 일일 배치에서 한국 시간 전날 접수된 신규 공시 | REALTIME | REALTIME |
-| 이전 날짜 누락분 또는 수동 `--as-of` 소급 수집 | BACKFILL | BACKFILL |
+| 한국 시간 당일 반복 조회로 발견한 신규 공시 | REALTIME | REALTIME |
+| 새벽 대조에서 발견한 전날 및 이전 날짜 누락분 또는 수동 `--as-of` 소급 수집 | BACKFILL | BACKFILL |
 | 이미 저장된 원문의 초기 백필 | 기존 값 또는 NULL 유지 | BACKFILL |
 
-매일 01:10 배치가 12월 30일에 실행되면 12월 29일 신규 접수분은 실시간, 12월 28일 누락분은 과거 처리 대상이다. `prioritize_from`은 다운로드 순서에만 쓰인다. 실시간 토픽을 사용해도 수집 주기는 하루 한 번이다.
-
-1. `disclosure.daily`가 목록을 보충하고 전날을 `realtime_day`로 넘긴다. 수동 소급 명령은 이 값을 넘기지 않는다.
-2. `disclosure.documents.run`은 다운로드 한도 적용 전에 전날 접수분 중 처리 이력이 없는 건을 `disclosure.filings.archive_request_mode`에 REALTIME으로 표시한다. 목록만으로 이벤트를 만들지 않는다. 과거 수집 실패 건은 실시간으로 전환하지 않는다.
-3. 최초 ZIP 저장 시 요청이 있으면 해당 모드를 우선한다. 한도 초과, 네트워크 재시도, 중단 후 재실행이나 수동 복구에도 요청이 유지된다. 기존 saved 건의 수집 이력은 유지한다. 발행기는 Outbox의 처리 모드로 토픽을 결정한다.
+[당일 조회](dart-intraday.md)는 목록 페이지와 최초 처리 모드를 같이 저장한다. 매일 01:10 배치는 전날 전체를 다시 대조한다. 기존에 지정한 요청은 재시도·자정·한도 초과 시에도 유지한다. `prioritize_from`은 다운로드 순서에만 쓰인다.
 
 수동 소급과 과거 누락분은 한도 안에서 실제 다운로드를 시작할 건만 선택하고, 네트워크 요청 전에 별도 자동 커밋으로 BACKFILL을 기록한다. 먼저 지정된 모드는 변경하지 않는다. 파일 설치 후 DB 롤백이 발생해도 다음 실행은 최초 모드를 유지한다. 예약 자체는 원문 저장이나 이벤트 등록이 아니다.
 

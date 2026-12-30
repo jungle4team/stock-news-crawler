@@ -31,3 +31,13 @@ CREATE TABLE IF NOT EXISTS disclosure.crawl_progress (
     completed_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (source, receipt_date)
 );
+
+-- A partial intraday pass never writes crawl_progress.
+ALTER TABLE disclosure.filings ADD COLUMN IF NOT EXISTS archive_request_mode text
+    CHECK (archive_request_mode IN ('REALTIME','BACKFILL'));
+CREATE TABLE IF NOT EXISTS disclosure.api_usage (
+    day date PRIMARY KEY,
+    calls integer NOT NULL,
+    historical integer NOT NULL,
+    blocked boolean NOT NULL DEFAULT false
+);

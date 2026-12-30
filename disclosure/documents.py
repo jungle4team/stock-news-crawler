@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 
 from disclosure.__main__ import HERE, api_key, year_before
 from news.database import database
+from disclosure.budget import Exhausted, Metered
 from pipeline.archive import INVALID, install, validate, verify
 
 ROOT = HERE.parent
@@ -57,6 +58,9 @@ def download(session, key, number, path):
         if not data.startswith(b'PK'):
             match = re.search(rb'<status>\s*(\d{3})\s*</status>', data[:4096])
             error = match[1].decode() if match else 'unexpected_response'
+            if error == '020' and isinstance(session, Metered):
+                session.block()
+                raise Exhausted('OpenDART 020')
             if error in ('013', '014'):
                 return None, error, None
             if error not in ('800', '900', 'unexpected_response'):
@@ -177,28 +181,21 @@ def reserve_backfill(db, number):
         WHERE source='DART' AND filing_id=%s AND archive_request_mode IS NULL""", (number,))
 
 
-def run(db, session, end, limit, key, *, start=None, prioritize_from=None, realtime_day=None):
-    if not db.execute("SELECT pg_try_advisory_lock(hashtext('disclosure.documents'))").fetchone()[0]:
-        raise StopDownload('another collector is running')
-    db.execute((HERE / 'documents.sql').read_text())
-    if realtime_day is not None:
-        # Persist before LIMIT and network I/O. A delayed ZIP keeps its original route.
-        # Never promote a historical retry or a previously saved document.
-        db.execute("""
-            UPDATE disclosure.filings f SET archive_request_mode='REALTIME'
-            WHERE f.source='DART' AND f.receipt_date=%s AND f.archive_request_mode IS NULL
-              AND NOT EXISTS (SELECT FROM disclosure.documents d
-                              WHERE d.source=f.source AND d.filing_id=f.filing_id)
-        """, (realtime_day,))
+def run(db, session, end, limit, key, *, start=None, prioritize_from=None, live_only=False):
+    if not live_only:
+        if not db.execute("SELECT pg_try_advisory_lock(hashtext('disclosure.documents'))").fetchone()[0]:
+            raise StopDownload('another collector is running')
+        db.execute((HERE / 'documents.sql').read_text())
     pending = db.execute("""
         SELECT f.filing_id, f.receipt_date FROM disclosure.filings f
         LEFT JOIN disclosure.documents d USING (source, filing_id)
         WHERE f.source='DART' AND f.receipt_date >= %s AND f.receipt_date < %s
           AND (d.status IS NULL OR d.status='retry')
+          AND (NOT %s OR f.archive_request_mode='REALTIME')
         ORDER BY (d.status IS NOT NULL), (f.receipt_date >= %s) DESC,
                  (f.market IN ('Y','K','N')) DESC,
                  f.receipt_date DESC, f.filing_id DESC LIMIT %s
-    """, (start or year_before(end), end, prioritize_from or end, limit)).fetchall()
+    """, (start or year_before(end), end, live_only, prioritize_from or end, limit)).fetchall()
     counts = {'saved': 0, 'missing': 0, 'retry': 0}
     print(datetime.now(KST), 'batch', len(pending), flush=True)
     consecutive = 0
@@ -210,15 +207,29 @@ def run(db, session, end, limit, key, *, start=None, prioritize_from=None, realt
         path = ROOT / 'data' / 'dart' / day.isoformat() / (number + '.zip')
         if not path.resolve().is_relative_to((ROOT / 'data' / 'dart').resolve()):
             raise StopDownload('invalid archive destination')
-        reserve_backfill(db, number)
-        data, error, collected_at = download(session, key, number, path)
-        status = save(db, number, path, data, error, collected_at)
+        # Separate live and bulk loops. Only this receipt is locked during HTTP.
+        lock = (int(number),)
+        if not db.execute('SELECT pg_try_advisory_lock(%s::bigint)', lock).fetchone()[0]:
+            continue
+        try:
+            if db.execute("""SELECT 1 FROM disclosure.documents WHERE source='DART'
+                    AND filing_id=%s AND status IN ('saved','missing')""", (number,)).fetchone():
+                continue
+            if not live_only:
+                reserve_backfill(db, number)
+            data, error, collected_at = download(session, key, number, path)
+            if live_only and error in ('013', '014'):
+                error = 'not_ready'
+            status = save(db, number, path, data, error, collected_at)
+        finally:
+            db.execute('SELECT pg_advisory_unlock(%s::bigint)', lock)
         counts[status] += 1
         if i % 100 == 0 or error or i == len(pending):
             print(datetime.now(KST), number, counts, error or '', flush=True)
         consecutive = consecutive + 1 if status == 'retry' else 0
         if consecutive >= 5:
             raise StopDownload('five consecutive failed downloads')
+    return counts
 
 
 def recover(db, number, digest, mode):
@@ -256,8 +267,9 @@ def main():
     key = api_key()
     with database() as db, requests.Session() as session:
         try:
-            run(db, session, args.as_of, args.limit, key)
-        except StopDownload as exc:
+            db.execute((HERE / 'schema.sql').read_text())
+            run(db, Metered(db, session), args.as_of, args.limit, key)
+        except (StopDownload, Exhausted) as exc:
             raise SystemExit(str(exc)) from None
 
 

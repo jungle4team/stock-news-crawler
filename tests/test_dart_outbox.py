@@ -74,7 +74,7 @@ class DartOutboxTests(DartCase):
         kwargs = {}
         if daily_run:
             kwargs = dict(
-                start=daily.START, prioritize_from=daily.END, realtime_day=end - timedelta(days=1)
+                start=daily.START, prioritize_from=daily.END
             )
         with (
             self.connect() as db,
@@ -83,10 +83,16 @@ class DartOutboxTests(DartCase):
             # Only local archives or a patched download. Never make an HTTP request.
             documents.run(db, None, end, limit, 'test', **kwargs)
 
+    def reserve_today(self, doc):
+        # Simulate the prior committed discovery, even when no ZIP can be fetched.
+        self.db.execute("""UPDATE disclosure.filings SET archive_request_mode='REALTIME'
+            WHERE filing_id=%s AND archive_request_mode IS NULL""", (doc,))
+
     def test_daily_realtime_and_older_backfill(self):
         # Both receipts meet the priority cutoff. Only yesterday's is new.
         old = self.filing()
         new = self.filing('dart_correction')
+        self.reserve_today(new[0])
         for _, path, data in (old, new):
             path.parent.mkdir(parents=True)
             path.write_bytes(data)
@@ -113,6 +119,7 @@ class DartOutboxTests(DartCase):
     def test_deferred_and_retried_daily_archive_keeps_mode(self):
         doc, path, data = self.filing('dart_correction')
         end = self.now.date()
+        self.reserve_today(doc)
         self.run_batch(end, limit=0)
         self.assertEqual(self.one('SELECT count(*) FROM disclosure.documents'), 0)
         with patch.object(documents, 'download', return_value=(None, 'network', None)):
@@ -130,7 +137,8 @@ class DartOutboxTests(DartCase):
         )
 
     def test_daily_file_recovery_after_rollback(self):
-        _, path, data = self.filing('dart_correction')
+        doc, path, data = self.filing('dart_correction')
+        self.reserve_today(doc)
         end = self.now.date()
         with (
             patch.object(documents, 'download', return_value=(data, None, self.now)),
@@ -156,6 +164,7 @@ class DartOutboxTests(DartCase):
 
     def test_recover_honors_pending_daily_request(self):
         doc, path, data = self.filing('dart_correction')
+        self.reserve_today(doc)
         self.run_batch(self.now.date(), limit=0)
         path.parent.mkdir(parents=True)
         path.write_bytes(data)

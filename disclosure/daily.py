@@ -12,6 +12,7 @@ import requests
 from disclosure.documents import ROOT, KST, StopDownload, api_key, run, year_before
 from disclosure.__main__ import collect_day, save_day
 from news.database import database
+from disclosure.budget import Metered, Exhausted
 
 LABEL = 'kr.jay.stock-news.dart-20261228'
 DOMAIN = f'gui/{os.getuid()}'
@@ -36,7 +37,7 @@ def install():
 
 
 START = year_before(END)
-DOCUMENT_LIMIT = 19000  # Leave headroom for listing pages and retries.
+DOCUMENT_LIMIT = 8000  # HTTP attempts are limited separately by the shared meter.
 
 
 def refresh_list(db, session, end, key):
@@ -49,7 +50,7 @@ def refresh_list(db, session, end, key):
     """, (START, end))}
     for offset in range((end - START).days):
         day = START + timedelta(days=offset)
-        if day not in done:
+        if day not in done or day == end - timedelta(days=1):
             filings = collect_day(session, key, day)
             save_day(db, day, filings)
             print(datetime.now(KST), 'filings', day, len(filings), flush=True)
@@ -66,13 +67,16 @@ def daily():
         if not db.execute("SELECT pg_try_advisory_lock(hashtext('disclosure.daily'))").fetchone()[0]:
             return
         key = api_key()
+        db.execute((ROOT / 'disclosure' / 'schema.sql').read_text())
+        session = Metered(db, session)
+        MARKER.parent.mkdir(parents=True, exist_ok=True)
         try:
             refresh_list(db, session, now.date(), key)
             run(db, session, now.date(), DOCUMENT_LIMIT, key, start=START,
-                prioritize_from=END, realtime_day=now.date() - timedelta(days=1))
+                prioritize_from=END)
         except (StopDownload, RuntimeError) as exc:
             print(datetime.now(KST), 'daily:', exc, flush=True)
-            if str(exc) in ('OpenDART 020', 'OpenDART 오류 코드 020'):
+            if isinstance(exc, Exhausted) or str(exc) in ('OpenDART 020', 'OpenDART 오류 코드 020'):
                 MARKER.write_text(today)
             raise SystemExit(1) from None
         MARKER.write_text(today)
