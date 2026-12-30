@@ -3,9 +3,8 @@
 import argparse
 import json
 import os
-import time
-from concurrent.futures import Future, as_completed, wait
 from threading import Event, Thread
+from time import monotonic
 
 import psycopg
 from kafka import KafkaProducer
@@ -45,25 +44,62 @@ def publish_one(db, producer, mode=None):
     return True
 
 
+def _new_producer(mode):
+    return KafkaProducer(
+        bootstrap_servers=os.environ['KAFKA_BOOTSTRAP_SERVERS'].split(','),
+        client_id=f'collected-{mode.lower()}',
+        acks='all',
+        max_block_ms=10000,
+        delivery_timeout_ms=DELIVERY_TIMEOUT_S * 1000,
+    )
+
+
+def _close_producer(producer, mode):
+    try:
+        producer.close(timeout=0)
+        return True
+    except Exception as exc:  # noqa: BLE001 - Any failed close may leave a sender alive.
+        print(mode, type(exc).__name__, 'closing producer', flush=True)
+        return False
+
+
 def _publish_mode(producer, mode, stop, connections):
-    # Never share a transaction or retry timer across topics.
-    while not stop.is_set():
+    # A connection attempt can't be cancelled through the registry yet.
+    with psycopg.connect(
+        os.environ['NEWS_DATABASE_URL'], autocommit=True, connect_timeout=3,
+    ) as db:
+        connections[mode] = db
         try:
-            # A connection attempt can't be cancelled through the registry yet.
-            with psycopg.connect(
-                os.environ['NEWS_DATABASE_URL'], autocommit=True, connect_timeout=3,
-            ) as db:
-                connections[mode] = db
-                while not stop.is_set():
-                    if not publish_one(db, producer, mode):
-                        stop.wait(1)
-        except (KafkaError, psycopg.OperationalError) as exc:
-            if stop.is_set():
-                return
-            print(mode, type(exc).__name__, f'retrying in {RETRY_DELAY_S}s', flush=True)
-            stop.wait(RETRY_DELAY_S)
+            while not stop.is_set():
+                if not publish_one(db, producer, mode):
+                    stop.wait(1)
         finally:
             connections[mode] = None
+
+
+def _run_mode(mode, stop, connections):
+    # Bootstrap, send, retry and close all belong to this mode's thread.
+    producer = None
+    try:
+        while not stop.is_set():
+            try:
+                if producer is None:
+                    producer = _new_producer(mode)
+                if not stop.is_set():
+                    _publish_mode(producer, mode, stop, connections)
+            except Exception as exc:  # noqa: BLE001 - Isolate worker faults, not interrupts.
+                if stop.is_set():
+                    return
+                # Keep the sender across ordinary outages and lost acknowledgements.
+                # On unexpected failures restart only this mode, after a clean close.
+                reuse = isinstance(exc, (KafkaError, TimeoutError, psycopg.Error))
+                if producer is not None and not reuse and _close_producer(producer, mode):
+                    producer = None
+                print(mode, type(exc).__name__, f'retrying in {RETRY_DELAY_S}s', flush=True)
+                stop.wait(RETRY_DELAY_S)
+    finally:
+        if producer is not None:
+            _close_producer(producer, mode)
 
 
 def _cancel_query(db):
@@ -78,24 +114,20 @@ def _cancel_query(db):
             continue
 
 
-def _publish_pending(producer, stop):
+def _publish_pending(stop):
     connections = dict.fromkeys(MODES)
-    workers = {mode: Future() for mode in MODES}
-
-    def work(mode):
-        try:
-            _publish_mode(producer, mode, stop, connections)
-        except BaseException as exc:
-            workers[mode].set_exception(exc)
-        else:
-            workers[mode].set_result(None)
-
-    # ThreadPoolExecutor joins its workers again at interpreter exit, even after
-    # shutdown(wait=False). A stalled backend must not keep the CLI alive.
+    workers = []
+    # Only an explicit stop or process interrupt shuts down both modes.
+    # Daemon workers keep a stalled backend from blocking interpreter exit.
     try:
         for mode in MODES:
-            Thread(target=work, args=(mode,), daemon=True).start()
-        next(as_completed(workers.values())).result()
+            thread = Thread(
+                target=_run_mode, args=(mode, stop, connections),
+                name=f'publisher-{mode}', daemon=True,
+            )
+            thread.start()
+            workers.append(thread)
+        stop.wait()
     finally:
         if not stop.is_set():
             stop.set()
@@ -104,38 +136,25 @@ def _publish_pending(producer, stop):
             for db in connections.values():
                 if db is not None:
                     Thread(target=_cancel_query, args=(db,), daemon=True).start()
-        wait(workers.values(), timeout=SHUTDOWN_GRACE_S)
+        deadline = monotonic() + SHUTDOWN_GRACE_S
+        for thread in workers:
+            thread.join(timeout=max(0, deadline - monotonic()))
 
 
 def run(once):
-    while True:
-        try:
-            producer = KafkaProducer(
-                bootstrap_servers=os.environ['KAFKA_BOOTSTRAP_SERVERS'].split(','),
-                acks='all',
-                max_block_ms=10000,
-                delivery_timeout_ms=DELIVERY_TIMEOUT_S * 1000,
-            )
-            break
-        except KafkaError as exc:
-            if once:
-                raise
-            print(type(exc).__name__, f'retrying in {RETRY_DELAY_S}s', flush=True)
-            time.sleep(RETRY_DELAY_S)
+    # Shared configuration errors cannot recover in either worker.
+    for name in ('KAFKA_BOOTSTRAP_SERVERS', 'NEWS_DATABASE_URL'):
+        if not os.environ.get(name, '').strip():
+            raise SystemExit(f'Missing {name}')
+    if not once:
+        return _publish_pending(Event())
+
+    producer = _new_producer('once')
     try:
-        if once:
-            with psycopg.connect(os.environ['NEWS_DATABASE_URL'], autocommit=True) as db:
-                publish_one(db, producer)
-        else:
-            _publish_pending(producer, Event())
+        with psycopg.connect(os.environ['NEWS_DATABASE_URL'], autocommit=True) as db:
+            publish_one(db, producer)
     finally:
-        try:
-            # Don't start another delivery wait after the shared shutdown grace.
-            producer.close(timeout=DELIVERY_TIMEOUT_S + 5 if once else 0)
-        except KafkaError as exc:
-            if once:
-                raise
-            print(type(exc).__name__, 'closing producer', flush=True)
+        producer.close(timeout=DELIVERY_TIMEOUT_S + 5)
 
 
 def main():
