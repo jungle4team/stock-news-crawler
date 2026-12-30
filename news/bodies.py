@@ -238,6 +238,11 @@ def check_text(text, summary, *, direct=False):
     return text.strip()
 
 
+def matches_listing(listed_title, summary, title, body):
+    """Require evidence from both the existing headline and its preview."""
+    return normalize(listed_title) == normalize(title) and check_text(body, summary) is not None
+
+
 class Publisher:
     def __init__(self, host):
         self.origin = "https://" + host
@@ -333,6 +338,7 @@ class Publisher:
 
 def persist(db, changes):
     with WRITE_LOCK, db.transaction(), db.cursor() as cur:
+        cur.execute("SET LOCAL pipeline.processing_mode='BACKFILL'")
         cur.executemany("""UPDATE news.news_articles SET content_status=%s,
             content=%s, content_url=%s, content_checked_at=now(),
             content_fetched_at=CASE WHEN %s THEN now() END
