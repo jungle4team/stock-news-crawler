@@ -3,6 +3,7 @@ import json
 import re
 
 from lxml.html import fromstring
+from news.publication import precision
 from news.classification.categories import LEGACY_GROUP, category_for, path_label
 
 # These inputs are restricted to the requested desks in direct.listings.
@@ -39,15 +40,17 @@ def article_section(name, url, data, listing_section=None):
     return None
 
 
-def published_time(data, fallback):
+def published_time(data, fallback, source=None, resolution=None):
     from datetime import datetime
     doc = fromstring(data.decode("utf8", "replace"))
     stamp = doc.xpath('string(//meta[@property="article:published_time"]/@content)')
     try:
         parsed = datetime.fromisoformat(stamp)
     except ValueError:
-        return fallback
-    return parsed if parsed.tzinfo else fallback
+        return fallback, source, resolution
+    if parsed.tzinfo:
+        return parsed, 'ARTICLE_META', precision(stamp)
+    return fallback, source, resolution
 
 # Dedicated feeds supplement the mixed news sitemaps. Labels refer to the
 # publisher's listing, not a prediction about an individual article.

@@ -91,5 +91,9 @@ class DirectTests(unittest.TestCase):
             </div><span class="txt-time">01-01 01:05</span></li></ul>'''
         site = MagicMock(origin="https://www.yna.co.kr")
         now = datetime(2027,1,1,2,tzinfo=KST)
-        self.assertEqual(list(section_rows(site,"연합뉴스",data,now)), [
-            ("Headline", now.replace(hour=1,minute=5), site.origin+"/view/AKR202612310123")])
+        times = {}
+        stamp = now.replace(hour=1, minute=5)
+        url = site.origin + "/view/AKR202612310123"
+        self.assertEqual(list(section_rows(site, "연합뉴스", data, now, times=times)),
+                         [("Headline", stamp, url)])
+        self.assertEqual(times[url, stamp], ("LISTING_INFERRED_YEAR", "MINUTE"))

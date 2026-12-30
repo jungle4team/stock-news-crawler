@@ -19,6 +19,7 @@ from news.sources.archive import SECTIONS
 from news.bodies import FEEDS, KST, Publisher, feed_entries
 from news.classification.categories import LEGACY_GROUP, category_for
 from news.database import database
+from news.publication import listing, precision
 from news.sources.dated import DATED, rows
 from news.sources.edaily import SECTIONS as EDAILY_SECTIONS
 from news.direct import ERRORS, read_article, section_rows
@@ -62,7 +63,7 @@ LINKS = {
 }
 
 
-def archive_rows(data, origin, name, day):
+def archive_rows(data, origin, name, day, *, times=None):
     doc = fromstring(data.decode("utf8","replace"))
     seen = set()
     for link in doc.xpath(LINKS[name]):
@@ -88,7 +89,8 @@ def archive_rows(data, origin, name, day):
         if matches:
             stamp = datetime(2000+int(matches[-1][0]),*(int(v or 0) for v in matches[-1][1:]),tzinfo=KST)
             if name != "SBS" or stamp.date() == day:
-                yield title, stamp, url
+                resolution = 'SECOND' if matches[-1][-1] else 'MINUTE'
+                yield listing(title, stamp, url, times, 'LISTING', resolution)
 
 
 def plans(start, end):
@@ -166,7 +168,7 @@ def xml_links(data):
     return [t.strip() for t in root.xpath('./*/*[local-name()="loc"]/text()')]
 
 
-def press_rows(data, origin, end):
+def press_rows(data, origin, end, *, times=None):
     doc=fromstring(data.decode('utf8','replace'))
     seen=set()
     for a in doc.xpath('//*[@id="section-list"]//a[contains(@href,"articleView")]'):
@@ -176,17 +178,19 @@ def press_rows(data, origin, end):
         seen.add(url)
         item=a.xpath("ancestor::li[1]")
         text=item[0].text_content() if item else ""
-        m=re.search(r'(?:(20\d\d)[.-])?(\d\d)[.-](\d\d)\s+(\d\d):(\d\d)',text)
-        stamp=None
+        m=re.search(r'(?:(20\d\d)[.-])?(\d\d)[.-](\d\d)\s+(\d\d):(\d\d)(?::(\d\d))?',text)
         if m:
             year=int(m[1] or end.year)
             if not m[1] and int(m[2])>end.month and end.month<=3:
                 year-=1
-            stamp=datetime(year,*map(int,m.groups()[1:]),tzinfo=KST)
-        yield None,stamp,url
+            stamp=datetime(year,*(int(v or 0) for v in m.groups()[1:]),tzinfo=KST)
+            source = 'LISTING' if m[1] else 'LISTING_INFERRED_YEAR'
+            yield listing(None, stamp, url, times, source, 'SECOND' if m[6] else 'MINUTE')
+        else:
+            yield None, None, url
 
 
-def page_rows(site, name, kind, pattern, day, page, end):
+def page_rows(site, name, kind, pattern, day, page, end, *, times=None):
     offset=1+(page-1)*20 if name=="동아일보" else page
     path=pattern.format(offset,day=day,page=page,offset=(page-1)*20)
     data=site.get(site.origin+path)
@@ -200,15 +204,15 @@ def page_rows(site, name, kind, pattern, day, page, end):
             url = (f"{site.origin}/News/Read?newsId={record['NEWS_ID']}"
                    f"&mediaCodeNo={record['MediaCodeNo']}")
             title = html.unescape(record.get("HEADLINE_HTML_DEL") or record["headline"])
-            items.append((title, stamp, url))
+            items.append(listing(title, stamp, url, times, 'LISTING', 'MINUTE'))
             hint = record.get("Category1CodeName")
         return items, hint if category_for(hint or "") else None
     if kind=="archive" or (kind=="date" and name=="SBS"):
         if name=="경기일보":
             hint=DESKS[path.split("?")[0].split("/")[-1]]
-        return list(archive_rows(data,site.origin,name,day)),hint
+        return list(archive_rows(data,site.origin,name,day,times=times)),hint
     if kind=="date":
-        result=[r for r in rows(name,site.origin,data) if r[1].date()==day]
+        result=[r for r in rows(name,site.origin,data,times=times) if r[1].date()==day]
         if name=="더팩트":
             result=[r for r in result if '/read/' in r[2]]
         return result,hint
@@ -217,13 +221,13 @@ def page_rows(site, name, kind, pattern, day, page, end):
             from news.sources.archive import headlines
             return [(t.text_content().strip(),None,urljoin(site.origin,a.get('href')))
                     for a,t,_ in headlines(name,data)],"경제"
-        return list(section_rows(site,name,data,end)),hint
+        return list(section_rows(site,name,data,end,times=times)),hint
     if kind=="press":
-        return list(press_rows(data,site.origin,end)),None
+        return list(press_rows(data,site.origin,end,times=times)),None
     if kind=="feed":
-        return list(feed_entries(data)),hint
+        return list(feed_entries(data,times=times)),hint
     if name in ("머니투데이","KBS","중앙일보"):
-        return list(feed_entries(data)),None
+        return list(feed_entries(data,times=times)),None
     return [(None,None,url) for url in xml_links(data)
             if not (name=="조선비즈" and re.match(r"https://biz[.]chosun[.]com/(en|jp|cn)/",url))],None
 
@@ -239,7 +243,8 @@ def retry(db, table, where, params, error, stopped):
 def scan(db,site,name,run,start,end,task):
     key,kind,pattern,day,page,last=task
     try:
-        items,hint=page_rows(site,name,kind,pattern,day,page,end)
+        times = {}
+        items,hint=page_rows(site,name,kind,pattern,day,page,end,times=times)
         items=[(t,s,u) for t,s,u in items if u.startswith(site.origin+'/')]
         status="pending"
         stamps=[s for _,s,_ in items if s]
@@ -264,9 +269,10 @@ def scan(db,site,name,run,start,end,task):
                     [(run,name,u[len(site.origin):],day) for _,_,u in items
                      if f"sitemap-{day:%Y%m}-" in u])
             else:
-                cur.executemany("""INSERT INTO news.history_queue(run_id,publisher,url,title,stamp,hint)
-                    VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                    [(run,name,u,t,s,hint) for t,s,u in items
+                cur.executemany("""INSERT INTO news.history_queue
+                    (run_id,publisher,url,title,stamp,hint,published_at_source,published_at_precision)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                    [(run,name,u,t,s,hint,*times.get((u,s),(None,None))) for t,s,u in items
                      if s is None or start<=s<=end])
             cur.execute("""UPDATE news.crawl_progress SET page=page+1,last_url=%s,
                 oldest=least(oldest,%s),status=%s,error=NULL,attempts=0,next_try=now()
@@ -275,18 +281,19 @@ def scan(db,site,name,run,start,end,task):
         retry(db,"crawl_progress","id=%s",(key,),exc,site.stopped)
 
 
-def metadata(data, title, stamp):
+def metadata(data, title, stamp, source=None, resolution=None):
     doc=fromstring(data.decode("utf8","replace"))
     if not title:
         title=doc.xpath('string(//meta[@property="og:title"]/@content)').strip()
         if not title:
             title=doc.xpath('string(//h1)').strip()
-    stamp=published_time(data,stamp)
+    stamp,source,resolution=published_time(data,stamp,source,resolution)
     if stamp is None:
         for raw in doc.xpath('//meta[@property="article:published_time" or @property="dd:published_time" or @property="og:pubdate" or @name="DC.date.issued"]/@content'):
             try:
                 dt=datetime.fromisoformat(raw)
                 stamp=dt if dt.tzinfo else dt.replace(tzinfo=KST)
+                source, resolution = 'ARTICLE_META', precision(raw)
                 break
             except ValueError:
                 continue
@@ -297,22 +304,26 @@ def metadata(data, title, stamp):
                 for item in data_obj if isinstance(data_obj,list) else [data_obj]:
                     if isinstance(item,dict) and item.get("datePublished"):
                         date=datetime.fromisoformat(item["datePublished"])
-                        return title,date.astimezone(KST) if date.tzinfo else date.replace(tzinfo=KST)
+                        stamp=date.astimezone(KST) if date.tzinfo else date.replace(tzinfo=KST)
+                        return title, stamp, 'JSON_LD', precision(item['datePublished'])
             except (ValueError,TypeError):
                 continue
-    return title,stamp
+    return title, stamp, source, resolution
 
 
 def article(db,site,name,run,start,end,row):
-    url,title,stamp,hint=row
+    url,title,stamp,hint,*timing=row
     exists=db.execute("SELECT 1 FROM news.news_articles WHERE content_url=%s AND content IS NOT NULL LIMIT 1",(url,)).fetchone()
     status="existing"
+    if not timing:
+        timing=[None,None]
     try:
         if not exists:
             data=site.get(url)
-            if name=="데일리안" and stamp==end:
-                stamp=None
-            title,stamp=metadata(data,title,stamp)
+            if name == "데일리안" and stamp == end and timing[0] in (None, 'RELATIVE'):
+                stamp = None
+                timing = [None, None]
+            title, stamp, *timing = metadata(data, title, stamp, *timing)
             section=article_section(name,url,data,hint)
             if not stamp or not title:
                 status="unverified"
@@ -323,30 +334,33 @@ def article(db,site,name,run,start,end,row):
             else:
                 body=read_article(data,name,title)
                 status="saved" if body else "unverified"
+                collected_at = datetime.now(KST) if body else None
         with db.transaction():
             if status=="saved":
                 db.execute("SET LOCAL pipeline.processing_mode='BACKFILL'")
                 filled=db.execute("""UPDATE news.news_articles SET content=%s,content_status='saved',
-                    content_checked_at=now(),content_fetched_at=now()
+                    content_checked_at=now(),content_fetched_at=%s
                     WHERE id=(SELECT min(id) FROM news.news_articles WHERE content_url=%s)
-                      AND content IS NULL""",(body,url))
+                      AND content IS NULL""",(body,collected_at,url))
                 result=filled if filled.rowcount else db.execute("""INSERT INTO news.news_articles
                     (source,external_id,publisher,title,url,published_at,raw_data,content,
                      content_url,content_status,content_checked_at,content_fetched_at,
-                     original_category,category,collection_mode)
-                    SELECT 'PUBLISHER',%s,%s,%s,%s,%s,%s,%s,%s,'saved',now(),now(),%s,%s,'BACKFILL'
+                     original_category,category,collection_mode,published_at_source,published_at_precision)
+                    SELECT 'PUBLISHER',%s,%s,%s,%s,%s,%s,%s,%s,'saved',now(),%s,
+                           %s,%s,'BACKFILL',%s,%s
                     WHERE NOT EXISTS(SELECT FROM news.news_articles WHERE content_url=%s)
                     ON CONFLICT (source,external_id) DO UPDATE SET content=excluded.content,
                         content_url=excluded.content_url,content_status='saved',
-                        content_checked_at=now(),content_fetched_at=now()
+                        content_checked_at=now(),content_fetched_at=excluded.content_fetched_at
                     WHERE news.news_articles.content IS NULL""",
                     (url,name,title,url,stamp,Jsonb(dict(title=title,url=url,section=section,
-                     published_at=stamp.isoformat(),history_run=run)),body,url,
-                     None if section==LEGACY_GROUP else section,category_for(section),url))
+                     published_at=stamp.isoformat(),history_run=run)),body,url,collected_at,
+                     None if section==LEGACY_GROUP else section,category_for(section),*timing,url))
                 if not result.rowcount:
                     status="existing"
-            db.execute("""UPDATE news.history_queue SET status=%s,stamp=%s,error=NULL
-                WHERE run_id=%s AND url=%s""",(status,stamp,run,url))
+            db.execute("""UPDATE news.history_queue SET status=%s,stamp=%s,error=NULL,
+                published_at_source=%s,published_at_precision=%s
+                WHERE run_id=%s AND url=%s""",(status,stamp,*timing,run,url))
     except PermissionError:
         db.execute("UPDATE news.history_queue SET status='blocked' WHERE run_id=%s AND url=%s",(run,url))
     except (*ERRORS, TypeError, AttributeError, IndexError) as exc:
@@ -384,7 +398,7 @@ def worker(name, run, start, end):
                 if site.stopped or live(db):
                     break
                 scan(db,site,name,run,start,end,task)
-            jobs=db.execute("""SELECT url,title,stamp,hint FROM news.history_queue
+            jobs=db.execute("""SELECT url,title,stamp,hint,published_at_source,published_at_precision FROM news.history_queue
                 WHERE run_id=%s AND publisher=%s AND status='pending' AND next_try<=now()
                 ORDER BY stamp ASC NULLS LAST,next_try,url LIMIT 32""",(run,name)).fetchall()
             for row in jobs:
