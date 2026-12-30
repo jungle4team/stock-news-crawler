@@ -7,6 +7,8 @@
 TEST_PIPELINE=1 .venv/bin/python -m unittest -v tests.test_publisher
 ```
 
+[일괄 발행 설정과 격리 벤치마크](publisher-batch.md)에서 `PUBLISHER_BATCH_SIZE`와 유휴 대기 비용을 확인한다.
+
 ## 수집기 없이 한 건 발행
 
 비어 있는 실습 DB와 전용 Kafka를 준비한다. 브로커에 documents.collected.realtime과 documents.collected.backfill 토픽이 있어야 한다. NEWS_DATABASE_URL은 해당 실습 DB의 접속 URI, KAFKA_BOOTSTRAP_SERVERS는 해당 브로커의 host:port 목록(쉼표 구분)으로 설정한다. 공유 서비스에서는 실행하지 않는다.
@@ -38,4 +40,4 @@ FROM pipeline.outbox WHERE published_at IS NULL;
 
 ## 공시 전달 확인
 
-일일 수집이 등록한 신규 공시는 `documents.collected.realtime`, 과거 보충과 초기 백필은 `documents.collected.backfill`로 보낸다. 예전에 실시간으로 확보한 공시도 초기 백필의 처리 모드는 BACKFILL이다. 발행기는 접수일이나 수집 이력으로 토픽을 다시 정하지 않는다. 두 경로에서 키는 모두 `DART:{접수번호}`이다.
+실시간 경로로 등록한 신규 공시는 `documents.collected.realtime`, 과거 보충과 초기 백필은 `documents.collected.backfill`로 보낸다. 예전에 실시간으로 확보한 공시도 초기 백필의 처리 모드는 BACKFILL이다. 발행기는 접수일이나 수집 이력으로 토픽을 다시 정하지 않는다. 두 경로에서 키는 모두 `DART:{접수번호}`이다.

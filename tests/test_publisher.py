@@ -27,7 +27,7 @@ class PublisherRetryTests(unittest.TestCase):
         from kafka.errors import KafkaTimeoutError
         from pipeline import publisher
 
-        self.db.execute.return_value.fetchone.side_effect = [self.row] * 3 + [None]
+        self.db.execute.return_value.fetchall.side_effect = [[self.row]] * 3 + [[]]
         producer = self.factory.return_value
         get = producer.send.return_value.get
         get.side_effect = [KafkaTimeoutError, KafkaTimeoutError, None]
@@ -52,13 +52,13 @@ class PublisherRetryTests(unittest.TestCase):
             call.args[1] for call in self.db.execute.call_args_list
             if call.args[0].startswith('UPDATE pipeline.outbox')
         ]
-        self.assertEqual(updates, [(self.row[0],)])
+        self.assertEqual(updates, [([self.row[0]],)])
 
     def test_once_fails_even_when_close_times_out(self):
         from kafka.errors import KafkaTimeoutError
         from pipeline import publisher
 
-        self.db.execute.return_value.fetchone.return_value = self.row
+        self.db.execute.return_value.fetchall.return_value = [self.row]
         producer = self.factory.return_value
         producer.send.return_value.get.side_effect = KafkaTimeoutError
         producer.close.side_effect = KafkaTimeoutError
