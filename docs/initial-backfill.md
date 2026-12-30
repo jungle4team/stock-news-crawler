@@ -31,3 +31,5 @@ COPY (SELECT DISTINCT source, document_id, document_version
 커서에서 후보를 나눠 읽으며 공시 ZIP을 검증하고 다른 연결로 문서마다 커밋한다. 이 단계에서 수집기를 시작해도 백필이 끝날 때까지 기다리지 않는다. 기존 원문 행은 그대로 두고 필요한 버전 스냅샷을 만든다. 손상·누락 파일은 제외하며 invalid archives 건수로 확인한다. 완료 키와 등록 이력이 모두 없는 경우에만 BACKFILL로 등록한다. collection_mode는 NULL을 포함해 유지한다. 중단 후 같은 방식으로 재실행할 수 있다. 동시 등록 시 모드를 제외한 고유 키가 최초 이벤트를 보존한다.
 
 일일 수집에서 이미 REALTIME으로 등록한 공시는 발행 대기 중이어도 제외한다. 기존 실시간 공시 중 등록·완료 이력이 모두 없는 버전은 `collection_mode=REALTIME`을 유지한 채 `processing_mode=BACKFILL`로 한 번만 등록한다. 다운로드 대기 표시만 있고 검증된 원문이 없는 공시는 대상에서 제외한다.
+
+[ZIP 저장소](dart-storage.md)는 수집기와 동일하게 설정한다. S3 접근 오류로 중단되면 권한과 연결을 확인하고 동일 기준의 완료 키 목록으로 재실행한다.

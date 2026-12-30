@@ -12,6 +12,7 @@ from disclosure import documents
 from disclosure.__main__ import HERE, api_key, fetch, save_filings
 from disclosure.budget import Exhausted, KST, Metered
 from news.database import database
+from pipeline.storage import StorageUnavailable
 
 
 def discover(db, session, key, today):
@@ -86,7 +87,7 @@ def main():
             try:
                 with database() as db:
                     poll(db, session, key, datetime.now(KST).date(), args.limit)
-            except (Exhausted, documents.StopDownload, psycopg.OperationalError) as exc:
+            except (Exhausted, documents.StopDownload, StorageUnavailable, psycopg.OperationalError) as exc:
                 print('intraday: paused', type(exc).__name__, flush=True)
                 if args.once:
                     raise SystemExit(1) from None
