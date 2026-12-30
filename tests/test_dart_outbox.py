@@ -1,9 +1,10 @@
 import hashlib
 import io
 import zipfile
-from unittest.mock import Mock
+from datetime import timedelta
+from unittest.mock import Mock, patch
 
-from disclosure import documents
+from disclosure import daily, documents
 from tests.dart_case import DartCase
 
 
@@ -41,3 +42,96 @@ class DartOutboxTests(DartCase):
         self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 2)
         latest = self.root / self.one('SELECT file_path FROM disclosure.documents')
         self.assertEqual(latest.read_bytes(), changed.getvalue())
+
+    def run_batch(self, end, *, daily_run=True, limit=10):
+        kwargs = {}
+        if daily_run:
+            kwargs = dict(
+                start=daily.START, prioritize_from=daily.END, realtime_day=end - timedelta(days=1)
+            )
+        with (
+            self.connect() as db,
+            patch.object(documents.shutil, 'disk_usage', return_value=Mock(free=20 * 1024**3)),
+        ):
+            # Only local archives or a patched download. Never make an HTTP request.
+            documents.run(db, None, end, limit, 'test', **kwargs)
+
+    def test_daily_realtime_and_older_backfill(self):
+        # Both receipts meet the priority cutoff. Only yesterday's is new.
+        old = self.filing()
+        new = self.filing('dart_correction')
+        for _, path, data in (old, new):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(data)
+        end = self.now.date()
+        self.run_batch(end)
+        self.assert_sample('dart_original')
+        row = self.db.execute(
+            """SELECT d.collection_mode, v.collection_mode, v.input, o.processing_mode, o.payload
+               FROM disclosure.documents d JOIN pipeline.document_versions v
+                 ON d.source=v.source AND d.filing_id=v.document_id
+               JOIN pipeline.outbox o ON (o.source,o.document_id,o.document_version)
+                                       =(v.source,v.document_id,v.document_version)
+               WHERE d.filing_id=%s""",
+            (new[0],),
+        ).fetchone()
+        history, version_mode, body, route, event = row
+        self.assertEqual((history, version_mode, route), ('REALTIME',) * 3)
+        self.assertEqual(body, self.samples['dart_correction']['request']['input'])
+        self.validator.validate(event)
+        self.assertEqual((event['collection_mode'], event['processing_mode']), ('REALTIME',) * 2)
+        self.run_batch(end + timedelta(days=1))
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 2)
+
+    def test_deferred_and_retried_daily_archive_keeps_mode(self):
+        doc, path, data = self.filing('dart_correction')
+        end = self.now.date()
+        self.run_batch(end, limit=0)
+        self.assertEqual(self.one('SELECT count(*) FROM disclosure.documents'), 0)
+        with patch.object(documents, 'download', return_value=(None, 'network')):
+            self.run_batch(end + timedelta(days=1))
+        self.assertEqual(self.one('SELECT status FROM disclosure.documents'), 'retry')
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+        self.run_batch(end + timedelta(days=2))
+        self.assertEqual(
+            self.db.execute(
+                'SELECT document_id,collection_mode,processing_mode FROM pipeline.outbox'
+            ).fetchall(),
+            [(doc, 'REALTIME', 'REALTIME')],
+        )
+
+    def test_daily_file_recovery_after_rollback(self):
+        _, path, data = self.filing('dart_correction')
+        end = self.now.date()
+        with (
+            patch.object(documents, 'download', return_value=(data, None)),
+            patch.object(documents, 'capture', side_effect=RuntimeError('interrupted')),
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                self.run_batch(end)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.one('SELECT count(*) FROM disclosure.documents'), 0)
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
+        self.run_batch(end + timedelta(days=1))
+        self.assertEqual(self.one('SELECT processing_mode FROM pipeline.outbox'), 'REALTIME')
+
+    def test_manual_retry_is_not_promoted_by_daily_run(self):
+        _, path, data = self.filing()
+        end = daily.END + timedelta(days=1)
+        with patch.object(documents, 'download', return_value=(None, 'network')):
+            self.run_batch(end, daily_run=False)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+        self.run_batch(end)
+        self.assert_sample('dart_original')
+
+    def test_recover_honors_pending_daily_request(self):
+        doc, path, data = self.filing('dart_correction')
+        self.run_batch(self.now.date(), limit=0)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+        documents.recover(self.db, doc, hashlib.sha256(data).hexdigest(), 'BACKFILL')
+        self.assertEqual(self.one('SELECT processing_mode FROM pipeline.outbox'), 'REALTIME')
+        self.assertEqual(self.one('SELECT collection_mode FROM disclosure.documents'), 'REALTIME')

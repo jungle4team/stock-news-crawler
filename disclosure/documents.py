@@ -1,4 +1,4 @@
-"""Download original OpenDART archives for a completed year of filing metadata."""
+"""Download and version original OpenDART archives for daily and historical runs."""
 import argparse
 import hashlib
 import re
@@ -95,8 +95,8 @@ def save(db, number, path, data, error, *, mode='BACKFILL'):
             install(path, data)
 
     with db.transaction():
-        db.execute("""SELECT 1 FROM disclosure.filings
-                      WHERE source='DART' AND filing_id=%s FOR UPDATE""", (number,))
+        request_mode, = db.execute("""SELECT archive_request_mode FROM disclosure.filings
+            WHERE source='DART' AND filing_id=%s FOR UPDATE""", (number,)).fetchone()
         previous = db.execute("""SELECT status FROM disclosure.documents
             WHERE source='DART' AND filing_id=%s""", (number,)).fetchone()
         if previous == ('saved',):
@@ -105,6 +105,9 @@ def save(db, number, path, data, error, *, mode='BACKFILL'):
             if not db.execute("""SELECT 1 FROM pipeline.snapshots
                     WHERE source='DART' AND document_id=%s""", (number,)).fetchone():
                 capture(db, number, None)
+        elif request_mode is not None:
+            # First save, including interrupted downloads recovered via --recover.
+            mode = request_mode
         db.execute("""
             INSERT INTO disclosure.documents AS d
                 (source, filing_id, status, file_path, size_bytes, sha256, error_code, collection_mode)
@@ -122,18 +125,28 @@ def save(db, number, path, data, error, *, mode='BACKFILL'):
     return status
 
 
-def run(db, session, end, limit, key):
+def run(db, session, end, limit, key, *, start=None, prioritize_from=None, realtime_day=None):
     if not db.execute("SELECT pg_try_advisory_lock(hashtext('disclosure.documents'))").fetchone()[0]:
         raise StopDownload('another collector is running')
     db.execute((HERE / 'documents.sql').read_text())
+    if realtime_day is not None:
+        # Persist before LIMIT and network I/O. A delayed ZIP keeps its original route.
+        # Never promote a historical retry or a previously saved document.
+        db.execute("""
+            UPDATE disclosure.filings f SET archive_request_mode='REALTIME'
+            WHERE f.source='DART' AND f.receipt_date=%s AND f.archive_request_mode IS NULL
+              AND NOT EXISTS (SELECT FROM disclosure.documents d
+                              WHERE d.source=f.source AND d.filing_id=f.filing_id)
+        """, (realtime_day,))
     pending = db.execute("""
         SELECT f.filing_id, f.receipt_date FROM disclosure.filings f
         LEFT JOIN disclosure.documents d USING (source, filing_id)
         WHERE f.source='DART' AND f.receipt_date >= %s AND f.receipt_date < %s
           AND (d.status IS NULL OR d.status='retry')
-        ORDER BY (d.status IS NOT NULL), (f.market IN ('Y','K','N')) DESC,
+        ORDER BY (d.status IS NOT NULL), (f.receipt_date >= %s) DESC,
+                 (f.market IN ('Y','K','N')) DESC,
                  f.receipt_date DESC, f.filing_id DESC LIMIT %s
-    """, (year_before(end), end, limit)).fetchall()
+    """, (start or year_before(end), end, prioritize_from or end, limit)).fetchall()
     counts = {'saved': 0, 'missing': 0, 'retry': 0}
     print(datetime.now(KST), 'batch', len(pending), flush=True)
     consecutive = 0
