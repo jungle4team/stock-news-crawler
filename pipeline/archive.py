@@ -7,6 +7,7 @@ import re
 import tempfile
 import zipfile
 import zlib
+from pathlib import Path
 
 INVALID = (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, ValueError)
 
@@ -27,12 +28,15 @@ def install(path, data):
             raise FileExistsError
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent) as temp:
-        temp.write(data)
-        temp.flush()
-        os.fsync(temp.fileno())
+    # Hard links share permissions, so let the umask apply when creating the file.
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temp = Path(directory) / 'archive'
+        with temp.open('xb') as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
         try:
-            os.link(temp.name, path)
+            os.link(temp, path)
         except FileExistsError:
             if path.is_symlink() or path.read_bytes() != data:
                 raise

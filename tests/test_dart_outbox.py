@@ -1,5 +1,7 @@
 import hashlib
 import io
+import os
+import stat
 import zipfile
 from datetime import timedelta
 from unittest.mock import Mock, patch
@@ -12,6 +14,29 @@ class DartOutboxTests(DartCase):
     def test_archive_contract(self):
         documents.save(self.db, *self.filing(), None)
         self.assert_sample('dart_original')
+
+    def test_archive_permissions_follow_umask(self):
+        for sample, mask, expected in (
+            ('dart_original', 0o022, 0o644),
+            ('dart_correction', 0o077, 0o600),
+        ):
+            with self.subTest(umask=oct(mask)):
+                doc, path, data = self.filing(sample)
+                changed = io.BytesIO()
+                with zipfile.ZipFile(changed, 'w') as z:
+                    z.writestr(doc + '.xml', '<changed/>')
+                updated = changed.getvalue()
+                hashed = path.with_suffix(f'.{hashlib.sha256(updated).hexdigest()}.zip')
+                for content, saved in ((data, path), (updated, hashed)):
+                    previous = os.umask(mask)
+                    try:
+                        documents.save(self.db, doc, path, content, None)
+                        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), expected)
+                        os.umask(0o027)
+                        documents.save(self.db, doc, path, content, None)
+                        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), expected)
+                    finally:
+                        os.umask(previous)
 
     def test_interruption_corruption_and_changed_archive(self):
         doc, path, data = self.filing()
