@@ -1,5 +1,6 @@
 """Finite, restartable history import. The realtime queue is never consumed here."""
 import argparse
+from news import telemetry, failures, lifetag
 import gzip
 import html
 import json
@@ -228,12 +229,29 @@ def page_rows(site, name, kind, pattern, day, page, end):
             if not (name=="조선비즈" and re.match(r"https://biz[.]chosun[.]com/(en|jp|cn)/",url))],None
 
 
-def retry(db, table, where, params, error, stopped):
-    delay=1800 if stopped else 300
-    db.execute(f"""UPDATE news.{table} SET attempts=attempts+1,
-        status=CASE WHEN attempts>=2 THEN 'failed' ELSE 'pending' END,
+def retry(db, table, where, params, error, stopped, *, fn_url=None):
+    reason = failures.code(error)
+    missing = fn_url and reason == "HTTP 404"
+    retries = 2
+    if missing:
+        retries = 1
+        match = re.fullmatch(r"https://www[.]fnnews[.]com/news/([0-9]{8})[0-9]{10}", fn_url)
+        if match:
+            try:
+                published = datetime.strptime(match[1], "%Y%m%d").date()
+            except ValueError:
+                pass
+            else:
+                if published < datetime.now(KST).date() - timedelta(days=1):
+                    retries = 0
+    delay = 7200 if missing else (1800 if stopped else 300)
+    if table == "history_queue":
+        where += " AND status='pending'"
+    measured = "processed_at=clock_timestamp()," if table == "history_queue" else ""
+    db.execute(f"""UPDATE news.{table} SET {measured} attempts=attempts+1,
+        status=CASE WHEN attempts>=%s THEN 'failed' ELSE 'pending' END,
         error=%s,next_try=now()+make_interval(secs=>%s) WHERE {where}""",
-        (str(error)[:160] or type(error).__name__,delay,*params))
+        (retries,reason,delay,*params))
 
 
 def scan(db,site,name,run,start,end,task):
@@ -308,6 +326,10 @@ def article(db,site,name,run,start,end,row):
     exists=db.execute("SELECT 1 FROM news.news_articles WHERE content_url=%s AND content IS NOT NULL LIMIT 1",(url,)).fetchone()
     status="existing"
     try:
+        if not exists and name == lifetag.FN and lifetag.matches(db, title, stamp, hint):
+            db.execute("""UPDATE news.history_queue SET processed_at=clock_timestamp(),status='excluded',error=NULL
+                WHERE run_id=%s AND url=%s AND status='pending'""", (run,url))
+            return
         if not exists:
             data=site.get(url)
             if name=="데일리안" and stamp==end:
@@ -345,12 +367,13 @@ def article(db,site,name,run,start,end,row):
                      None if section==LEGACY_GROUP else section,category_for(section),url))
                 if not result.rowcount:
                     status="existing"
-            db.execute("""UPDATE news.history_queue SET status=%s,stamp=%s,error=NULL
-                WHERE run_id=%s AND url=%s""",(status,stamp,run,url))
-    except PermissionError:
-        db.execute("UPDATE news.history_queue SET status='blocked' WHERE run_id=%s AND url=%s",(run,url))
+            db.execute("""UPDATE news.history_queue SET processed_at=clock_timestamp(),status=%s,stamp=%s,error=NULL
+                WHERE run_id=%s AND url=%s AND status='pending'""",(status,stamp,run,url))
+    except PermissionError as exc:
+        db.execute("UPDATE news.history_queue SET processed_at=clock_timestamp(),status='blocked',error=%s WHERE run_id=%s AND url=%s AND status='pending'",
+                   (failures.code(exc),run,url))
     except (*ERRORS, TypeError, AttributeError, IndexError) as exc:
-        retry(db,"history_queue","run_id=%s AND url=%s",(run,url),exc,site.stopped)
+        retry(db,"history_queue","run_id=%s AND url=%s",(run,url),exc,site.stopped,fn_url=url if name==lifetag.FN else None)
 
 
 # Realtime holds its own pre-existing session lock. Observe it without taking it.
@@ -360,19 +383,46 @@ def live(db):
         AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))""").fetchone()[0]
 
 
+# work() submits at most one worker per publisher in each batch.
+_RULES = {}
+_RULE_FAILURES = {}
+
+
+def history_rules(db, site, name, run):
+    cached = _RULES.get(site.origin)
+    if cached and time.monotonic() < cached[0]:
+        site.rules = cached[1]
+        return True
+    try:
+        site.load_rules()
+    except ERRORS as exc:
+        failures_so_far = min(_RULE_FAILURES.get(name, 0) + 1, 5)
+        _RULE_FAILURES[name] = failures_so_far
+        transient = failures.code(exc) in ("timeout", "network")
+        delay = max(60 * 2 ** (failures_so_far - 1) if transient else 1800,
+                    int(site.retry_after) + 1)
+        # Persist the cooldown across restarts. No URL or list was attempted.
+        with db.transaction():
+            for table in ("crawl_progress", "history_queue"):
+                db.execute(f"""UPDATE news.{table} SET next_try=now()+make_interval(secs=>%s)
+                    WHERE run_id=%s AND publisher=%s AND status='pending'
+                    AND next_try < now()+make_interval(secs=>%s)""", (delay, run, name, delay))
+        print(datetime.now(KST).isoformat(), name, "rules", type(exc).__name__,
+              failures.code(exc), "retry in", delay, flush=True)
+        return False
+    _RULE_FAILURES.pop(name, None)
+    _RULES[site.origin] = (time.monotonic() + 600, site.rules)
+    return True
+
+
 def worker(name, run, start, end):
     site=Publisher(FEEDS[name][0])
+    site.monitor_source = (name, "history")
     try:
         with database() as db:
             if live(db):
                 return
-            try:
-                site.load_rules()
-            except ERRORS as exc:
-                print(name,"rules",repr(exc)[:100],flush=True)
-                for table in ("crawl_progress","history_queue"):
-                    retry(db,table,"run_id=%s AND publisher=%s AND status='pending' AND next_try<=now()",
-                          (run,name),exc,True)
+            if not history_rules(db, site, name, run):
                 return
             # Bound the discovery lead for large monthly or daily sitemaps.
             full=db.execute("""SELECT EXISTS(SELECT 1 FROM news.history_queue
@@ -387,6 +437,8 @@ def worker(name, run, start, end):
             jobs=db.execute("""SELECT url,title,stamp,hint FROM news.history_queue
                 WHERE run_id=%s AND publisher=%s AND status='pending' AND next_try<=now()
                 ORDER BY stamp ASC NULLS LAST,next_try,url LIMIT 32""",(run,name)).fetchall()
+            if name == lifetag.FN and not site.stopped and any(t and s for _,t,s,_ in jobs):
+                lifetag.refresh(db, "history")
             for row in jobs:
                 if site.stopped or live(db):
                     break
@@ -402,6 +454,11 @@ def worker(name, run, start, end):
 def work(db,run):
     start,end=db.execute("SELECT starts_at,ends_at FROM news.history_runs WHERE id=%s",(run,)).fetchone()
     print("History",run,start,end,flush=True)
+    saved, waiting, lists = db.execute("""
+        SELECT count(*) FILTER(WHERE status='saved'),count(*) FILTER(WHERE status='pending'),
+        (SELECT count(*) FROM news.crawl_progress WHERE run_id=%s AND status='pending')
+        FROM news.history_queue WHERE run_id=%s""", (run, run)).fetchone()
+    telemetry.checkpoint(run, saved, waiting, lists)
     turns = {n: 0 for n in FEEDS}
     for (name,) in db.execute("""SELECT DISTINCT publisher FROM news.crawl_progress
             WHERE run_id=%s AND (page>1 OR attempts>0)""",(run,)):
@@ -423,6 +480,7 @@ def work(db,run):
                 return
             names=[name for name,due in pending if due<=datetime.now(KST)]
             if not names:
+                print(datetime.now(KST).isoformat(), "waiting until", pending[0][1], flush=True)
                 time.sleep(30)
                 continue
             names.sort(key=lambda n:(turns[n],n not in DAILY))
