@@ -68,7 +68,8 @@ def daily():
         key = api_key()
         try:
             refresh_list(db, session, now.date(), key)
-            run(db, session, now.date(), DOCUMENT_LIMIT, key, start=START, prioritize_from=END)
+            run(db, session, now.date(), DOCUMENT_LIMIT, key, start=START,
+                prioritize_from=END, realtime_day=now.date() - timedelta(days=1))
         except (StopDownload, RuntimeError) as exc:
             print(datetime.now(KST), 'daily:', exc, flush=True)
             if str(exc) in ('OpenDART 020', 'OpenDART 오류 코드 020'):
