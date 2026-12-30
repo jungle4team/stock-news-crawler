@@ -91,7 +91,7 @@ def save(db, number, path, data, error):
     return status
 
 
-def run(db, session, end, limit, key):
+def run(db, session, end, limit, key, *, start=None, prioritize_from=None):
     if not db.execute("SELECT pg_try_advisory_lock(hashtext('disclosure.documents'))").fetchone()[0]:
         raise StopDownload('another collector is running')
     db.execute((HERE / 'documents.sql').read_text())
@@ -100,9 +100,10 @@ def run(db, session, end, limit, key):
         LEFT JOIN disclosure.documents d USING (source, filing_id)
         WHERE f.source='DART' AND f.receipt_date >= %s AND f.receipt_date < %s
           AND (d.status IS NULL OR d.status='retry')
-        ORDER BY (d.status IS NOT NULL), (f.market IN ('Y','K','N')) DESC,
+        ORDER BY (d.status IS NOT NULL), (f.receipt_date >= %s) DESC,
+                 (f.market IN ('Y','K','N')) DESC,
                  f.receipt_date DESC, f.filing_id DESC LIMIT %s
-    """, (year_before(end), end, limit)).fetchall()
+    """, (start or year_before(end), end, prioritize_from or end, limit)).fetchall()
     counts = dict(saved=0, missing=0, retry=0)
     print(datetime.now(KST), 'batch', len(pending), flush=True)
     consecutive = 0
