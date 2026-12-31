@@ -10,6 +10,7 @@ from . import sources as src
 from .http import fetcher
 from .releases import read_events
 from .rules import validate_point, validate_release
+from .storage import COLUMNS, record
 from .publication import chip_time, find_time
 
 KST = ZoneInfo("Asia/Seoul")
@@ -119,8 +120,7 @@ def prepare(fetch, code, after, now, times):
             validate_release(*key, stamp)
             if stamp > now:
                 break
-        records.append((p.code, p.day, p.frequency, p.unit, p.value, p.upper, p.effective,
-                        p.source, p.url, p.report, p.status, stamp))
+        records.append(record(p, stamp))
     return records
 
 
@@ -128,10 +128,8 @@ def append(db, records):
     if not records:
         return 0
     with db.transaction(), db.cursor() as cur:
-        cur.executemany("""INSERT INTO macro.economic_indicators
-            (indicator_code, reference_date, frequency, unit, actual_value, upper_value,
-             effective_from, source, source_url, report_date, status, released_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        cur.executemany(f"""INSERT INTO macro.economic_indicators ({COLUMNS})
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (indicator_code, reference_date) DO NOTHING""", records)
         return cur.rowcount
 

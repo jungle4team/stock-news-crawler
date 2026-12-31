@@ -1,7 +1,6 @@
 """One-shot import of ten years of public economic data into the local stock DB."""
 import argparse
 from datetime import date, datetime, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
@@ -9,8 +8,8 @@ import requests
 from news.database import database
 from . import sources as src
 from .http import fetcher
-from .releases import apply_releases
 from .rules import validate_point
+from .storage import store
 
 
 def ten_years_before(stop):
@@ -63,46 +62,6 @@ def validate(rows, stop):
         if (len(days) < 2350 or (stop-days[-1]).days > 21 or (days[0]-start).days > 10
                 or any((b-a).days > 10 for a,b in zip(days, days[1:]))):
             raise ValueError(f"unexpected coverage gap: {code}")
-
-
-def store(db, rows):
-    with db.transaction():
-        db.execute("SELECT pg_advisory_xact_lock(34278,4)")
-        db.execute(Path(__file__).with_name("schema.sql").read_text())
-        db.execute("""CREATE TEMP TABLE stage_indicators
-            (LIKE macro.economic_indicators INCLUDING DEFAULTS INCLUDING INDEXES)
-            ON COMMIT DROP""")
-        with db.cursor() as cur, cur.copy("""COPY stage_indicators
-                (indicator_code,reference_date,frequency,unit,actual_value,upper_value,
-                 effective_from,source,source_url,report_date,status) FROM STDIN""") as copy:
-            for p in rows:
-                validate_point(p)
-                copy.write_row((p.code,p.day,p.frequency,p.unit,p.value,p.upper,p.effective,
-                                p.source,p.url,p.report,p.status))
-        db.execute("""DELETE FROM stage_indicators s USING macro.economic_indicators old
-            WHERE (s.indicator_code,s.reference_date) = (old.indicator_code,old.reference_date)
-              AND (to_jsonb(s)-'collected_at'-'released_at')
-                = (to_jsonb(old)-'collected_at'-'released_at')""")
-        revised = db.execute("""INSERT INTO macro.indicator_revisions
-                (indicator_code,reference_date,prior_row)
-            SELECT old.indicator_code,old.reference_date,to_jsonb(old)
-            FROM macro.economic_indicators old
-            JOIN stage_indicators USING(indicator_code,reference_date)""").rowcount
-        writes = db.execute("""INSERT INTO macro.economic_indicators AS old
-            SELECT * FROM stage_indicators
-            ON CONFLICT (indicator_code,reference_date) DO UPDATE SET
-                frequency=excluded.frequency, unit=excluded.unit,
-                actual_value=excluded.actual_value, upper_value=excluded.upper_value,
-                effective_from=excluded.effective_from, source=excluded.source,
-                source_url=excluded.source_url, report_date=excluded.report_date,
-                status=excluded.status, collected_at=excluded.collected_at,
-                released_at=CASE WHEN excluded.status <> 'unavailable'
-                    AND old.effective_from IS NOT DISTINCT FROM excluded.effective_from
-                    THEN old.released_at END""").rowcount
-        # A caller may group multiple imports in the same outer transaction.
-        db.execute("DROP TABLE pg_temp.stage_indicators")
-        apply_releases(db)
-        return writes - revised, revised
 
 
 def main():
