@@ -1,0 +1,10 @@
+[Unit]
+Description=JAY live news every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:02/5:00 Asia/Seoul
+AccuracySec=1s
+Unit=jay-job@news.service
+
+[Install]
+WantedBy=timers.target
