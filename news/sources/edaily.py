@@ -27,10 +27,20 @@ def editions(site, dates):
                     break
 
 
+def remove_widgets(node):
+    """The HTML edition and the article page share these inline ads and captions."""
+    for child in node.xpath('.//div[@id or @class] | .//td[@class]'):
+        if (child.get("id") in {"view_ad01", "view_ad02"}
+                or {"gg_textshow", "view_ad02"}.intersection(child.classes)
+                or (child.tag == "td" and "caption" in child.classes)):
+            child.drop_tree()  # The next paragraph can be the element's tail.
+
+
 def body_text(markup):
     if not markup:
         return None
     doc = fromstring("<div>" + markup + "</div>")
+    remove_widgets(doc)
     for node in doc.xpath(".//script|.//style|.//iframe|.//noscript|.//form"):
         node.drop_tree()
     for br in doc.xpath(".//br|.//p"):

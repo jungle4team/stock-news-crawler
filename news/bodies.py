@@ -151,7 +151,7 @@ def news1_text(data):
                      and isinstance(part.get("content"), str) and part["content"].strip())
 
 
-# A page-wide extractor can select related stories instead of a short article.
+# A page-wide extractor can select related stories or skip text after photos and ads.
 # For these publishers a missing or ambiguous body must fail closed.
 SCOPED_BODIES = {
     "국민일보": '//*[@id="articleBody"]',
@@ -159,6 +159,10 @@ SCOPED_BODIES = {
     "매일경제": '//div[contains(concat(" ",normalize-space(@class)," ")," news_cnt_detail_wrap ")]',
     "전자신문": '//*[@id="articleBody"]',
     "조선비즈": '//section[contains(concat(" ",normalize-space(@class)," ")," article-body ")]',
+    "KBS": '//*[@id="cont_newstext" and not(ancestor::*[@id="mailHtmlContents"])]',
+    "뉴시스": '//div[contains(concat(" ",normalize-space(@class)," ")," viewer ")]//article',
+    "오마이뉴스": '//div[contains(concat(" ",normalize-space(@class)," ")," at_contents ")]',
+    "이데일리": '//div[contains(concat(" ",normalize-space(@class)," ")," news_body ")]',
 }
 NON_BODY_CLASSES = {
     "국민일보": {"article_recommend", "origin_btn_wrap", "ad_wrap_content"},
@@ -166,6 +170,13 @@ NON_BODY_CLASSES = {
     "매일경제": {"ai-tabs", "is_blind", "content-loginDashboard"},
     "전자신문": {"ad_newsroom1234"},
     "조선비즈": {"arcad", "arcad-wrapper", "dfpAd"},
+    "KBS": {"artical-btm"},
+    "뉴시스": {"article_photo"},
+    "오마이뉴스": {"omn-photo"},
+}
+NON_BODY_IDS = {
+    "뉴시스": {"view_ad"},
+    "오마이뉴스": {"dvCenterAd"},
 }
 
 ARTICLE_PATHS = {
@@ -176,10 +187,8 @@ ARTICLE_PATHS = {
     "연합뉴스": '//div[@class="story-news article"]',
     "머니투데이": '//*[@id="articleView"]',
     "동아일보": '//section[@class="news_view"]',
-    "뉴시스": '//div[@class="viewer"]//article',
     "한국경제": '//*[@id="articletxt"]',
     "중앙일보": '//*[@id="article_body"]',
-    "KBS": '//div[@class="view_con_text"]',
 }
 
 
@@ -187,13 +196,20 @@ def article_element(data, publisher, *, doc=None):
     if doc is None:
         doc = fromstring(data.decode("utf-8", "replace"))
     nodes = doc.xpath(ARTICLE_PATHS[publisher])
+    if publisher == "KBS" and not nodes:
+        # The legacy layout can also occur inside a hidden copy for email.
+        nodes = doc.xpath('//div[@class="view_con_text" and not(ancestor::*[@id="mailHtmlContents"])]')
     if len(nodes) != 1:
         return None
     node = nodes[0]
     if publisher in SCOPED_BODIES:
-        excluded = NON_BODY_CLASSES[publisher]
-        for item in node.xpath('.//*[@class]'):
-            if excluded.intersection(item.classes):
+        if publisher == "이데일리":
+            edaily.remove_widgets(node)
+        excluded = NON_BODY_CLASSES.get(publisher, set())
+        excluded_ids = NON_BODY_IDS.get(publisher, ())
+        for item in node.xpath('.//*[@class or @id]'):
+            if item.get("id") in excluded_ids or excluded.intersection(item.classes):
+                # lxml keeps the following article text (tail) when dropping the subtree.
                 item.drop_tree()
         for cell in node.xpath('.//td|.//th'):
             cell.tail = " " + (cell.tail or "")
