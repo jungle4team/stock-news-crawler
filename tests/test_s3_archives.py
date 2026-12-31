@@ -3,8 +3,9 @@ import base64
 import hashlib
 import io
 import os
+import traceback
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from disclosure import documents
 from pipeline.archive_copy import compare
@@ -12,6 +13,39 @@ from pipeline.backfill import reconcile
 from pipeline.storage import LocalArchives, S3Archives, StorageUnavailable, storage_for
 from tests.dart_case import DartCase
 from tests.test_archive_history import revision
+
+
+class ArchiveFailureTests(unittest.TestCase):
+    def test_configuration_checked_before_first_candidate(self):
+        for mode, setting in [('S3', 'DART_ARCHIVE_STORAGE'), ('s3', 'DART_S3_PREFIX')]:
+            with (
+                self.subTest(mode=mode),
+                patch.dict(os.environ, DART_ARCHIVE_STORAGE=mode, DART_S3_BUCKET='test-bucket',
+                           DART_S3_PREFIX='/crawler/dart'),
+                patch('pipeline.storage.s3_store', side_effect=lambda b, p: S3Archives(Mock(), b, p)),
+                patch('pipeline.backfill._candidate_cursor') as cursor,
+            ):
+                with self.assertRaisesRegex(ValueError, setting):
+                    reconcile(Mock(), Mock(), ())
+                cursor.assert_not_called()
+
+    def test_copy_failure_identifies_truncated_source_and_stops(self):
+        number = '20261228000001'
+        key = f'2026-12-28/{number}.zip'
+        body = {'receipt_date': '2026-12-28', 'archive': {
+            'relative_path': key, 'sha256': 'a' * 64, 'size_bytes': 4}}
+        db = MagicMock()
+        rows = db.cursor.return_value.__enter__.return_value
+        rows.__iter__.return_value = [(number, body)] * 2
+        source, destination = Mock(), Mock()
+        source.read.return_value = b'abc'
+        with self.assertRaisesRegex(ValueError, 'archive mismatch') as caught:
+            compare(db, source, destination, copy=True)
+        output = ''.join(traceback.format_exception_only(caught.exception))
+        self.assertIn(number, output)
+        self.assertIn(key, output)
+        source.read.assert_called_once_with(key)
+        destination.put.assert_not_called()
 
 
 def error(status, code):
@@ -85,6 +119,20 @@ class S3Tests(DartCase):
         self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
         documents.save(self.db, doc, path, data, None)
         self.assert_sample('dart_original')
+
+    def test_backfill_invalid_settings_leave_counts_unchanged(self):
+        doc, path, data = self.filing()
+        documents.save(self.db, doc, path, data, None)
+        self.live()
+        self.db.execute('DELETE FROM pipeline.outbox')
+        self.factory.side_effect = lambda bucket, prefix: S3Archives(self.client, bucket, prefix)
+        counts = 'SELECT (SELECT count(*) FROM pipeline.snapshots), (SELECT count(*) FROM pipeline.outbox)'
+        before = self.db.execute(counts).fetchone()
+        for setting, value in [('DART_ARCHIVE_STORAGE', 'S3'), ('DART_S3_PREFIX', '/crawler/dart')]:
+            with self.subTest(setting=setting), patch.dict(os.environ, {setting: value}), self.connect() as reader:
+                with self.assertRaisesRegex(ValueError, setting):
+                    reconcile(reader, self.db, (), self.root)
+                self.assertEqual(self.db.execute(counts).fetchone(), before)
 
     def test_backfill_checks_remote_content_and_errors(self):
         doc, path, data = self.filing()

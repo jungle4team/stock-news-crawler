@@ -20,7 +20,7 @@ def validate(data, number):
             raise zipfile.BadZipFile('invalid CRC')
 
 
-def verify(root, number, body, *, store=None):
+def verify(root, number, body, store=None):
     archive = body['archive']
     relative = archive['relative_path']
     digest = archive['sha256']

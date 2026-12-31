@@ -19,10 +19,15 @@ def compare(db, source, destination, *, copy=False):
             WHERE NOT EXISTS (SELECT FROM pipeline.snapshots s WHERE s.source='DART'
                 AND s.document_id=c.filing_id AND s.input=c.input)""")
         for number, body in rows:
-            data = verify(ROOT, number, body, store=source)
-            if copy:
-                destination.put(body['archive']['relative_path'], data)
-            verify(ROOT, number, body, store=destination)
+            relative = body['archive']['relative_path']
+            try:
+                data = verify(ROOT, number, body, store=source)
+                if copy:
+                    destination.put(relative, data)
+                verify(ROOT, number, body, store=destination)
+            except Exception as exc:
+                exc.add_note(f'filing_id={number} relative_path={relative}')
+                raise
             count += 1
     return count
 
