@@ -73,9 +73,12 @@ def download(session, key, number, path):
 
 
 def capture(db, number, route, collected_at=None):
-    row = db.execute("""SELECT collection_mode,input,published_at_source,published_at_precision
-                        FROM disclosure.archive_candidates
-                        WHERE filing_id=%s""", (number,)).fetchone()
+    row = db.execute("""SELECT d.collection_mode,d.input,
+                        CASE WHEN f.published_at IS NOT NULL THEN f.published_at_source END,
+                        CASE WHEN f.published_at IS NOT NULL THEN f.published_at_precision END
+                        FROM disclosure.archive_candidates d
+                        JOIN disclosure.filings f ON f.source='DART' AND f.filing_id=d.filing_id
+                        WHERE d.filing_id=%s""", (number,)).fetchone()
     if not row:
         raise ValueError('no saved archive candidate')
     mode, body, source, precision = row
