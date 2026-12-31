@@ -1,0 +1,11 @@
+[Unit]
+Description=JAY daily DART archive
+
+[Timer]
+OnCalendar=*-*-* 01:10:00 Asia/Seoul
+AccuracySec=1s
+Persistent=true
+Unit=jay-job@dart-daily.service
+
+[Install]
+WantedBy=timers.target

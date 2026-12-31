@@ -1,0 +1,20 @@
+[Unit]
+Description=JAY collector job %i
+Wants=network-online.target
+Requires=docker.service
+After=network-online.target docker.service
+ConditionPathExists=/opt/jay-collector/deploy/ec2/private/verified
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/jay-collector/deploy/ec2
+ExecCondition=/bin/bash /opt/jay-collector/deploy/ec2/control.sh _check %i
+ExecStartPre=/usr/bin/flock -w 180 /run/lock/jay-collector-db.lock /usr/bin/docker compose up -d --wait db
+Environment=JAY_PORTS=
+ExecStart=/usr/bin/docker compose run --rm --no-deps -T --name jay-%i -e JAY_ACTIVATE=%i $JAY_PORTS %i
+ExecStop=-/usr/bin/docker stop -t 25 jay-%i
+TimeoutStartSec=300
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

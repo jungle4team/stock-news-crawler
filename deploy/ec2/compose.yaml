@@ -1,0 +1,111 @@
+name: jay-collector
+
+x-logs: &logs
+  driver: local
+  options: {max-size: "10m", max-file: "3"}
+
+x-worker: &worker
+  image: ${COMPOSE_PROJECT_NAME:-jay-collector}-worker:local
+  profiles: [manual]
+  pull_policy: never
+  depends_on:
+    db: {condition: service_healthy}
+  networks: [store, egress]
+  secrets:
+    - source: writer
+      target: connection
+  volumes:
+    - ./private/data:/srv/jay/data
+  read_only: true
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:mode=1777,size=256m"]
+  logging: *logs
+
+x-dart: &dart
+  <<: *worker
+  env_file: ./private/dart.env
+  secrets:
+    - source: writer
+      target: connection
+    - source: dart
+      target: dart_key
+
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/admin
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    secrets: [admin]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [store]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    logging: *logs
+
+  check:
+    <<: *worker
+    build:
+      context: ../..
+      dockerfile: deploy/ec2/Dockerfile
+    networks: [store]
+    command: [check]
+  news:
+    <<: *worker
+    command: [news]
+  history:
+    <<: *worker
+    command: [history]
+  dart-live:
+    <<: *dart
+    command: [dart-live]
+  dart-daily:
+    <<: *dart
+    command: [dart-daily]
+  macro:
+    <<: *worker
+    command: [macro]
+  publisher:
+    <<: *worker
+    command: [publisher]
+    env_file: ./private/kafka.env
+    volumes:
+      - ./private/data:/srv/jay/data:ro
+  monitor:
+    <<: *worker
+    command: [monitor]
+    networks: [store, dashboard]
+    ports: ["127.0.0.1:8765:8765"]
+    volumes:
+      - ./private/data:/srv/jay/data:ro
+      - ./private/data/telemetry:/srv/jay/data/telemetry
+    secrets:
+      - source: reader
+        target: connection
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  pgdata:
+networks:
+  store: {internal: true}
+  egress: {}
+  dashboard: {}
+secrets:
+  admin:
+    file: ./private/admin
+  writer:
+    file: ./private/writer.dsn
+  reader:
+    file: ./private/reader.dsn
+  dart:
+    file: ./private/dart.key
