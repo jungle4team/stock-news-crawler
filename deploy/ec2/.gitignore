@@ -1,0 +1,12 @@
+private/
+*.dump
+*.tar
+*.tar.gz
+*.tsv
+*.dsn
+*.key
+*.env
+*.log
+dist/
+checksums
+__pycache__/

@@ -1,0 +1,19 @@
+FROM postgres:17
+
+# Tests start isolated clusters with initdb/pg_ctl, never the image's default DB.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv \
+    && python3 -m venv /opt/ci && mkdir -p /private/tmp /suite/data \
+    && rm -rf /var/lib/apt/lists/*
+ENV PATH="/opt/ci/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    HOME=/tmp AWS_EC2_METADATA_DISABLED=true
+
+WORKDIR /suite
+COPY requirements*.txt ./
+RUN set -eu; set -- -r requirements-pipeline-test.txt; \
+    if [ -f requirements-s3.txt ]; then set -- "$@" -r requirements-s3.txt; fi; \
+    python -m pip install --no-cache-dir "$@" && python -m pip check
+
+# Dockerfile.test.dockerignore limits this to code and synthetic fixtures.
+COPY --chown=postgres:postgres . .
+USER postgres
+ENTRYPOINT ["python", "-m", "unittest", "discover", "-v", "-s", "tests", "-t", "."]

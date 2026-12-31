@@ -1,0 +1,22 @@
+schemaVersion: '2.2'
+description: Update the installed JAY crawler using a pinned ECR image in the configured repository.
+parameters:
+  Revision:
+    type: String
+    interpolationType: ENV_VAR
+    allowedPattern: '^[0-9a-f]{40}$'
+  ImageDigest:
+    type: String
+    interpolationType: ENV_VAR
+    allowedPattern: '^sha256:[0-9a-f]{64}$'
+mainSteps:
+  - action: aws:runShellScript
+    name: updateCrawler
+    precondition:
+      StringEquals: [platformType, Linux]
+    inputs:
+      timeoutSeconds: '780'
+      runCommand:
+        - |
+          set -eu
+          exec /usr/bin/python3 /opt/jay-collector/deploy/ec2/update.py "$SSM_Revision" "$SSM_ImageDigest" >/dev/null 2>&1
