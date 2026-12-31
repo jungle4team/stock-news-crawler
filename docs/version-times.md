@@ -48,6 +48,8 @@ TEST_PIPELINE=1 .venv/bin/python -m unittest
 
 스키마를 적용해 볼 때는 비어 있거나 테스트용으로 준비한 격리 DB만 지정한다. 구버전 초기 백필은 전체 열을 읽으므로 스키마 변경과 동시에 실행하지 않는다. SQL 네 개를 순서대로 한 트랜잭션에 적용한 뒤 새 수집기·백필 코드를 사용한다. SQL은 재적용할 수 있다.
 
+이 스키마를 적용한 뒤에는 이전 버전의 `schema.sql`을 다시 적용할 수 없다(`each UNION query must have the same number of columns`). 이전 뷰의 `SELECT *`가 원인이며 이번 변경에서는 다루지 않는다. 코드를 되돌려도 스키마는 그대로 둔다.
+
 ```sh
 : "${NEWS_DATABASE_URL:?set isolated DB}"
 psql -X -1 -v ON_ERROR_STOP=1 "$NEWS_DATABASE_URL" \

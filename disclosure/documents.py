@@ -4,7 +4,7 @@ import hashlib
 import re
 import shutil
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
@@ -79,9 +79,12 @@ def download(session, key, number, path):
 
 
 def capture(db, number, route, collected_at=None):
-    row = db.execute("""SELECT collection_mode,input,published_at_source,published_at_precision
-                        FROM disclosure.archive_candidates
-                        WHERE filing_id=%s""", (number,)).fetchone()
+    row = db.execute("""SELECT d.collection_mode,d.input,
+                        CASE WHEN f.published_at IS NOT NULL THEN f.published_at_source END,
+                        CASE WHEN f.published_at IS NOT NULL THEN f.published_at_precision END
+                        FROM disclosure.archive_candidates d
+                        JOIN disclosure.filings f ON f.source='DART' AND f.filing_id=d.filing_id
+                        WHERE d.filing_id=%s""", (number,)).fetchone()
     if not row:
         raise ValueError('no saved archive candidate')
     mode, body, source, precision = row
@@ -181,25 +184,59 @@ def reserve_backfill(db, number):
         WHERE source='DART' AND filing_id=%s AND archive_request_mode IS NULL""", (number,))
 
 
+def live_pending(db, start, end, limit):
+    # Bound both queues before merging. The last slot goes to the oldest retry
+    # even when new receipts alone would fill the batch.
+    fresh = db.execute("""
+        SELECT f.filing_id, f.receipt_date, NULL FROM disclosure.filings f
+        WHERE f.source='DART' AND f.archive_request_mode='REALTIME'
+          AND f.receipt_date >= %s AND f.receipt_date < %s
+          AND NOT EXISTS (SELECT FROM disclosure.documents d
+                          WHERE d.source=f.source AND d.filing_id=f.filing_id)
+        ORDER BY (f.market IN ('Y','K','N')) DESC, f.receipt_date DESC, f.filing_id DESC
+        LIMIT %s
+    """, (start, end, limit)).fetchall()
+    retries = db.execute("""
+        SELECT f.filing_id, f.receipt_date, coalesce(d.error_code, '') FROM disclosure.filings f
+        JOIN disclosure.documents d USING (source, filing_id)
+        WHERE f.source='DART' AND f.archive_request_mode='REALTIME'
+          AND f.receipt_date >= %s AND f.receipt_date < %s AND d.status='retry'
+          AND (f.receipt_date >= %s OR d.error_code IS NULL
+               OR d.error_code NOT IN ('not_ready', 'not_ready_wait'))
+          AND (d.error_code IS DISTINCT FROM 'not_ready_wait'
+               OR d.checked_at <= now() - interval '30 minutes')
+        ORDER BY d.checked_at, f.filing_id DESC LIMIT %s
+    """, (start, end, end - timedelta(days=2), max(1, limit - len(fresh)))).fetchall()
+    if limit == 1 and fresh and retries:
+        last = db.execute("""SELECT last_live_retry FROM disclosure.api_usage
+            WHERE last_live_retry IS NOT NULL ORDER BY day DESC LIMIT 1""").fetchone()
+        if last == (False,):
+            return retries
+    if limit > 1 and retries and len(fresh) == limit:
+        fresh.pop()
+    return (fresh + retries)[:limit]
+
+
 def run(db, session, end, limit, key, *, start=None, prioritize_from=None, live_only=False):
     if not live_only:
         if not db.execute("SELECT pg_try_advisory_lock(hashtext('disclosure.documents'))").fetchone()[0]:
             raise StopDownload('another collector is running')
         db.execute((HERE / 'documents.sql').read_text())
-    pending = db.execute("""
-        SELECT f.filing_id, f.receipt_date FROM disclosure.filings f
-        LEFT JOIN disclosure.documents d USING (source, filing_id)
-        WHERE f.source='DART' AND f.receipt_date >= %s AND f.receipt_date < %s
-          AND (d.status IS NULL OR d.status='retry')
-          AND (NOT %s OR f.archive_request_mode='REALTIME')
-        ORDER BY (d.status IS NOT NULL), (f.receipt_date >= %s) DESC,
-                 (f.market IN ('Y','K','N')) DESC,
-                 f.receipt_date DESC, f.filing_id DESC LIMIT %s
-    """, (start or year_before(end), end, live_only, prioritize_from or end, limit)).fetchall()
+        pending = db.execute("""
+            SELECT f.filing_id, f.receipt_date, d.error_code FROM disclosure.filings f
+            LEFT JOIN disclosure.documents d USING (source, filing_id)
+            WHERE f.source='DART' AND f.receipt_date >= %s AND f.receipt_date < %s
+              AND (d.status IS NULL OR d.status='retry')
+            ORDER BY (d.status IS NOT NULL), (f.receipt_date >= %s) DESC,
+                     (f.market IN ('Y','K','N')) DESC,
+                     f.receipt_date DESC, f.filing_id DESC LIMIT %s
+        """, (start or year_before(end), end, prioritize_from or end, limit)).fetchall()
+    else:
+        pending = live_pending(db, start or year_before(end), end, limit)
     counts = {'saved': 0, 'missing': 0, 'retry': 0}
     print(datetime.now(KST), 'batch', len(pending), flush=True)
     consecutive = 0
-    for i, (number, day) in enumerate(pending, 1):
+    for i, (number, day, previous_error) in enumerate(pending, 1):
         if not re.fullmatch('[0-9]{14}', number):
             raise StopDownload('invalid filing ID')
         if storage_for(ROOT).local and shutil.disk_usage(ROOT).free < 10 * 1024**3:
@@ -216,15 +253,20 @@ def run(db, session, end, limit, key, *, start=None, prioritize_from=None, live_
             if not live_only:
                 reserve_backfill(db, number)
             data, error, collected_at = download(session, key, number, path)
-            if live_only and error in ('013', '014'):
-                error = 'not_ready'
+            unavailable = live_only and error in ('013', '014')
+            if unavailable:
+                repeated = previous_error in ('not_ready', 'not_ready_wait')
+                error = 'not_ready_wait' if repeated else 'not_ready'
             status = save(db, number, path, data, error, collected_at)
         finally:
             db.execute('SELECT pg_advisory_unlock(%s::bigint)', lock)
+        if live_only and i == len(pending):
+            db.execute("""UPDATE disclosure.api_usage SET last_live_retry=%s
+                WHERE day=(SELECT max(day) FROM disclosure.api_usage)""", (previous_error is not None,))
         counts[status] += 1
         if i % 100 == 0 or error or i == len(pending):
             print(datetime.now(KST), number, counts, error or '', flush=True)
-        consecutive = consecutive + 1 if status == 'retry' else 0
+        consecutive = consecutive + 1 if status == 'retry' and not unavailable else 0
         if consecutive >= 5:
             raise StopDownload('five consecutive failed downloads')
     return counts

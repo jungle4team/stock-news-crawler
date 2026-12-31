@@ -26,8 +26,6 @@ SELECT d.filing_id, d.collection_mode, jsonb_build_object(
     'stock_code',f.stock_code,'receipt_date',to_char(f.receipt_date,'YYYY-MM-DD'),
     'published_at',pipeline.utc(f.published_at),
     'archive',jsonb_build_object('relative_path',substr(d.file_path,length('data/dart/')+1),
-        'size_bytes',d.size_bytes,'sha256',d.sha256)) AS input,
-    CASE WHEN f.published_at IS NOT NULL THEN f.published_at_source END AS published_at_source,
-    CASE WHEN f.published_at IS NOT NULL THEN f.published_at_precision END AS published_at_precision
+        'size_bytes',d.size_bytes,'sha256',d.sha256)) AS input
 FROM disclosure.documents d JOIN disclosure.filings f USING(source,filing_id)
 WHERE d.source='DART' AND d.status='saved' AND d.file_path LIKE 'data/dart/%';

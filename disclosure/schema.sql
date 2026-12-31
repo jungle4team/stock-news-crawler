@@ -41,3 +41,5 @@ CREATE TABLE IF NOT EXISTS disclosure.api_usage (
     historical integer NOT NULL,
     blocked boolean NOT NULL DEFAULT false
 );
+-- Persist the turn across one-shot polls when only one ZIP fits.
+ALTER TABLE disclosure.api_usage ADD COLUMN IF NOT EXISTS last_live_retry boolean;

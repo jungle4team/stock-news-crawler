@@ -51,6 +51,25 @@ class PublicationTests(unittest.TestCase):
 
 
 class VersionTimeTests(DartCase):
+    def test_archive_candidates_accepts_previous_view_definition(self):
+        # The previous downloader executes this definition on every run.
+        self.db.execute("""CREATE OR REPLACE VIEW disclosure.archive_candidates AS
+            SELECT d.filing_id, d.collection_mode, jsonb_build_object(
+                'report_name',f.report_name,'corp_name',f.corp_name,'corp_code',f.corp_code,
+                'stock_code',f.stock_code,'receipt_date',to_char(f.receipt_date,'YYYY-MM-DD'),
+                'published_at',pipeline.utc(f.published_at),
+                'archive',jsonb_build_object(
+                    'relative_path',substr(d.file_path,length('data/dart/')+1),
+                    'size_bytes',d.size_bytes,'sha256',d.sha256)) AS input
+            FROM disclosure.documents d JOIN disclosure.filings f USING(source,filing_id)
+            WHERE d.source='DART' AND d.status='saved'
+              AND d.file_path LIKE 'data/dart/%'""")
+        self.assertEqual(
+            [field.name for field in self.db.execute(
+                'SELECT * FROM disclosure.archive_candidates LIMIT 0').description],
+            ['filing_id', 'collection_mode', 'input'],
+        )
+
     def timing(self):
         return self.db.execute("""SELECT collected_at,snapshot_created_at,
             published_at_source,published_at_precision FROM pipeline.snapshots
@@ -235,6 +254,17 @@ class VersionTimeTests(DartCase):
         self.assertEqual([t[0] for t in self.timing()], [self.now, later])
         self.assertEqual(self.timing()[1][2:], ("TEST_SOURCE", "MINUTE"))
         self.assertEqual(self.one("SELECT count(*) FROM pipeline.outbox"), 2)
+
+    def test_dart_initial_backfill_keeps_publication_evidence(self):
+        doc, path, data = self.filing()
+        self.db.execute("""UPDATE disclosure.filings SET published_at=%s,
+            published_at_source='TEST_SOURCE', published_at_precision='MINUTE'""",
+            (self.now,))
+        with patch.object(documents, 'capture'):
+            documents.save(self.db, doc, path, data, None, self.now)
+        with self.connect() as reader:
+            self.assertEqual(reconcile(reader, self.db, [], self.root), (1, 0))
+        self.assertEqual(self.timing()[0][2:], ('TEST_SOURCE', 'MINUTE'))
 
     def test_schema_upgrade_keeps_existing_times_unknown_and_v1_unchanged(self):
         self.live()

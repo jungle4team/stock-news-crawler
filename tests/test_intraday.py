@@ -149,3 +149,95 @@ class IntradayTests(DartCase):
             self.poll(response(page(2, 2, self.b)), archive(self.a))
         self.assertEqual(self.one('SELECT document_id FROM pipeline.outbox'), self.a['rcept_no'])
         self.assertEqual(self.one('SELECT count(*) FROM disclosure.crawl_progress'), 0)
+
+    def test_unavailable_does_not_stop_new_downloads(self):
+        rows = [filing(self.day, n) for n in range(1, 11)]
+        missing = [response(b'<status>014</status>') for _ in range(5)]
+        counts, calls = self.poll(response(page(1, 1, *rows)), *missing,
+                                  *map(archive, reversed(rows[:5])))
+        self.assertEqual((counts['saved'], counts['retry'], calls), (5, 5, 11))
+
+    def test_retry_rotates_across_limit_and_new_arrivals(self):
+        self.poll(response(page(1, 1, self.a)), *[requests.Timeout()] * 3)
+        listing = response(page(1, 1, self.a, self.b))
+        self.poll(listing, response(b'<status>014</status>'), limit=1)
+        self.poll(listing, response(b'<status>013</status>'), limit=1)
+        newer = response(page(1, 1, self.a, self.b, filing(self.day, 3)))
+        self.poll(newer, archive(self.a), limit=1)
+        self.assertEqual(self.one('SELECT document_id FROM pipeline.outbox'), self.a['rcept_no'])
+
+    def test_repeated_unavailable_waits_then_saves_realtime(self):
+        listing = response(page(1, 1, self.a))
+        for code in (b'013', b'014'):
+            self.poll(listing, response(b'<status>' + code + b'</status>'))
+        self.assertEqual(self.poll(listing)[1], 1)
+        self.db.execute("UPDATE disclosure.documents SET checked_at=now()-interval '30 minutes'")
+        self.assertEqual(self.poll(listing, archive(self.a))[1], 2)
+        self.assertEqual(self.one('SELECT processing_mode FROM pipeline.outbox'), 'REALTIME')
+
+    def test_five_real_failures_still_stop(self):
+        rows = [filing(self.day, n) for n in range(6)]
+        with self.assertRaisesRegex(documents.StopDownload, 'five consecutive'):
+            self.poll(response(page(1, 1, *rows)), *[requests.Timeout()] * 15)
+        self.assertEqual(self.one("SELECT count(*) FROM disclosure.documents WHERE status='retry'"), 5)
+
+    def test_smaller_daily_list_keeps_receipts_and_checkpoint(self):
+        self.poll(response(page(1, 1, self.a, self.b)), limit=0)
+        tomorrow = self.day + timedelta(days=1)
+        session = Mock()
+        session.get.side_effect = [response(page(1, 1, self.a)), archive(self.b), archive(self.a),
+                                   response({'status': '013'})]
+        with self.connect() as db, patch.object(daily, 'START', self.day):
+            meter = Metered(db, session)
+            daily.refresh_list(db, meter, tomorrow, 'test')
+            self.assertEqual(self.one('SELECT total_count FROM disclosure.crawl_progress'), 2)
+            documents.run(db, meter, tomorrow, 10, 'test')
+            save_day(db, self.day, [])
+            daily.refresh_list(db, meter, tomorrow + timedelta(days=1), 'test')
+        self.assertEqual(session.get.call_count, 4)
+        self.assertEqual(self.one('SELECT count(*) FROM disclosure.crawl_progress'), 2)
+        self.assertEqual(self.one("SELECT count(*) FROM pipeline.outbox WHERE processing_mode='REALTIME'"), 2)
+
+    def test_extra_receipt_cannot_mask_missing_listed_id(self):
+        self.poll(response(page(1, 1, self.a)), limit=0)
+        with patch('disclosure.__main__.save_filings'):
+            with self.assertRaisesRegex(RuntimeError, 'DB 건수 불일치'):
+                save_day(self.db, self.day, [self.b])
+        self.assertEqual(self.one('SELECT count(*) FROM disclosure.crawl_progress'), 0)
+
+    def test_full_batch_starts_with_listed_new_then_oldest_retry(self):
+        self.poll(response(page(1, 1, self.a, self.b)),
+                  response(b'<status>014</status>'), response(b'<status>013</status>'))
+        self.db.execute("""UPDATE disclosure.documents SET checked_at=now()-interval '1 minute'
+                           WHERE filing_id=%s""", (self.a['rcept_no'],))
+        c, d, e = (filing(self.day, n) for n in (3, 4, 5))
+        e['corp_cls'] = 'E'
+        self.poll(response(page(1, 1, c, d, e)), archive(d), archive(self.a), limit=2)
+        self.poll(response(page(1, 1, c, d, e)), archive(c), archive(self.b), limit=2)
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 4)
+
+    def test_unavailable_expires_after_next_day_but_network_retries_continue(self):
+        c = filing(self.day, 3)
+        self.poll(response(page(1, 1, self.a, self.b, c)), *[requests.Timeout()] * 3,
+                  response(b'<status>013</status>'), response(b'<status>014</status>'))
+        self.db.execute("""UPDATE disclosure.documents SET error_code='not_ready_wait',
+            checked_at=now()-interval '31 minutes' WHERE filing_id=%s""", (self.a['rcept_no'],))
+        later = self.day + timedelta(days=2)
+        new = filing(later, 1)
+        listing = response(page(1, 1, new))
+        self.assertEqual(self.poll(listing, archive(new), archive(c), day=later)[1], 3)
+        self.assertEqual(self.poll(listing, day=later)[1], 1)
+        self.assertEqual(self.one("SELECT count(*) FROM disclosure.documents WHERE status='retry'"), 2)
+        session = Mock()
+        session.get.side_effect = [archive(self.b), response(b'<status>014</status>')]
+        counts = documents.run(self.db, Metered(self.db, session), later, 10, 'test')
+        self.assertEqual((counts['saved'], counts['missing']), (1, 1))
+        self.assertEqual(self.one("SELECT count(*) FROM pipeline.outbox WHERE processing_mode='REALTIME'"), 3)
+
+    def test_next_day_unavailable_retry_preserves_realtime(self):
+        listing = response(page(1, 1, self.a))
+        for _ in range(2):
+            self.poll(listing, response(b'<status>014</status>'))
+        self.db.execute("UPDATE disclosure.documents SET checked_at=now()-interval '31 minutes'")
+        self.poll(response({'status': '013'}), archive(self.a), day=self.day + timedelta(days=1))
+        self.assertEqual(self.one('SELECT processing_mode FROM pipeline.outbox'), 'REALTIME')
