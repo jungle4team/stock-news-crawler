@@ -39,7 +39,7 @@ def _run_unresponsive_db_child(stall_cancel):
     blocked = Event()
 
     def execute(sql, params):
-        if params == ('REALTIME',):
+        if params[0] == 'REALTIME':
             blocked.set()
         else:
             blocked.wait()
@@ -90,7 +90,7 @@ class PublisherRetryTests(unittest.TestCase):
 
         from pipeline import publisher
 
-        self.db.execute.return_value.fetchone.side_effect = [self.row] * 3 + [None]
+        self.db.execute.return_value.fetchall.side_effect = [[self.row]] * 3 + [[]]
         producer = self.factory.return_value
         get = producer.send.return_value.get
         get.side_effect = [KafkaTimeoutError, KafkaTimeoutError, None]
@@ -106,9 +106,9 @@ class PublisherRetryTests(unittest.TestCase):
             patch.object(stop, 'wait', side_effect=[False, False, KeyboardInterrupt]) as wait,
             self.assertRaises(KeyboardInterrupt),
         ):
-            publisher._run_mode('REALTIME', stop, {})
+            publisher._run_mode('REALTIME', stop, {}, publisher.DEFAULTS['REALTIME'])
 
-        self.assertEqual([c.args[0] for c in wait.call_args_list], [5, 5, 1])
+        self.assertEqual([c.args[0] for c in wait.call_args_list], [5, 5, 0.5])
         self.factory.assert_called_once()
         self.assertEqual(self.factory.call_args.kwargs['delivery_timeout_ms'], 30000)
         producer.close.assert_called_once()
@@ -119,12 +119,12 @@ class PublisherRetryTests(unittest.TestCase):
             call.args[1] for call in self.db.execute.call_args_list
             if call.args[0].startswith('SELECT event_id')
         ]
-        self.assertEqual(claims, [('REALTIME',)] * 4)
+        self.assertEqual(claims, [('REALTIME', 8)] * 4)
         updates = [
             call.args[1] for call in self.db.execute.call_args_list
             if call.args[0].startswith('UPDATE pipeline.outbox')
         ]
-        self.assertEqual(updates, [(self.row[0],)])
+        self.assertEqual(updates, [([self.row[0]],)])
 
     def test_sigint_during_delivery_does_not_wait_again_on_close(self):
         from kafka.errors import KafkaTimeoutError
@@ -132,7 +132,7 @@ class PublisherRetryTests(unittest.TestCase):
         from pipeline import publisher
 
         stop, sending = Event(), Event()
-        self.db.execute.return_value.fetchone.return_value = self.row
+        self.db.execute.return_value.fetchall.return_value = [self.row]
         producer = self.factory.return_value
 
         def await_delivery(timeout):
@@ -223,13 +223,13 @@ class PublisherRetryTests(unittest.TestCase):
         producer = self.factory.return_value
         producer.send.side_effect = [RuntimeError('send failed'), Mock()]
         producer.close.side_effect = [KafkaTimeoutError(), None]
-        self.db.execute.return_value.fetchone.side_effect = [self.row, self.row, None]
+        self.db.execute.return_value.fetchall.side_effect = [[self.row], [self.row], []]
         stop = Event()
         with (
             patch.object(stop, 'wait', side_effect=[False, KeyboardInterrupt]),
             self.assertRaises(KeyboardInterrupt),
         ):
-            publisher._run_mode('REALTIME', stop, {})
+            publisher._run_mode('REALTIME', stop, {}, publisher.DEFAULTS['REALTIME'])
         self.factory.assert_called_once()
         self.assertEqual(producer.close.call_count, 2)
         self.assertEqual(producer.send.call_args_list, [producer.send.call_args] * 2)
@@ -239,7 +239,7 @@ class PublisherRetryTests(unittest.TestCase):
 
         from pipeline import publisher
 
-        self.db.execute.return_value.fetchone.return_value = self.row
+        self.db.execute.return_value.fetchall.return_value = [self.row]
         producer = self.factory.return_value
         producer.send.return_value.get.side_effect = KafkaTimeoutError
         producer.close.side_effect = KafkaTimeoutError
@@ -288,12 +288,13 @@ class PublisherTests(PipelineCase):
         self.assertIsNone(self.one('SELECT published_at FROM pipeline.outbox'))
 
     @contextmanager
-    def publishing(self, factory):
+    def publishing(self, factory, **settings):
         from pipeline import publisher
 
         stop = Event()
         with (
-            patch.dict(os.environ, NEWS_DATABASE_URL=self.dsn, KAFKA_BOOTSTRAP_SERVERS='test'),
+            patch.dict(os.environ, NEWS_DATABASE_URL=self.dsn, KAFKA_BOOTSTRAP_SERVERS='test',
+                       **settings),
             patch.object(publisher, 'KafkaProducer', side_effect=factory) as create,
             patch.object(publisher, 'RETRY_DELAY_S', 0.01),
             ThreadPoolExecutor(max_workers=1) as pool,
@@ -387,6 +388,7 @@ class PublisherTests(PipelineCase):
             (Jsonb(self.samples['news_initial']['request']['input']),),
         )
         self.live('one')
+        self.live('two')
         backfill, live = Queue(), Queue()
 
         # Control Kafka responses independently, without sleeping to sequence threads.
@@ -402,16 +404,23 @@ class PublisherTests(PipelineCase):
         clients = {'collected-backfill': Mock(), 'collected-realtime': Mock()}
         for producer in clients.values():
             producer.send.side_effect = send
-        with self.publishing(lambda client_id, **config: clients[client_id]) as factory:
+        with self.publishing(
+            lambda client_id, **config: clients[client_id],
+            PUBLISHER_REALTIME_BATCH_SIZE='1', PUBLISHER_BACKFILL_BATCH_SIZE='2',
+        ) as factory:
             key, value, lost = backfill.get(timeout=5)
             self.assertEqual(key, self.samples['news_initial']['key'].encode())
             self.assertEqual(json.loads(value), self.one(
                 "SELECT payload FROM pipeline.outbox "
                 "WHERE processing_mode='BACKFILL' AND document_id='102'"
             ))
-            self.live('two')
+            next_key, _, next_ack = backfill.get(timeout=5)
+            self.assertEqual(next_key, b'PUBLISHER:103')
+            next_ack.set_result(None)
             live.get(timeout=5).set_result(None)
-            second = live.get(timeout=5)  # First live commit precedes the timeout.
+            second = live.get(timeout=5)
+            # REALTIME commits one at a time while the BACKFILL batch awaits its first ack.
+            self.assertEqual(self.one('SELECT count(published_at) FROM pipeline.outbox'), 1)
             lost.set_exception(KafkaTimeoutError())
             retry_key, retry_value, failed = backfill.get(timeout=5)
             self.assertEqual((retry_key, retry_value), (key, value))
@@ -425,11 +434,9 @@ class PublisherTests(PipelineCase):
                 "SELECT processing_mode, count(published_at) FROM pipeline.outbox "
                 "GROUP BY processing_mode"
             ))
-            self.assertEqual(counts, {'REALTIME': 2, 'BACKFILL': 0})
+            # The second backfill ack committed even though the first was lost.
+            self.assertEqual(counts, {'REALTIME': 2, 'BACKFILL': 1})
             recovered.set_result(None)
-            next_key, _, next_ack = backfill.get(timeout=5)
-            self.assertEqual(next_key, b'PUBLISHER:103')
-            next_ack.set_result(None)
             third.set_result(None)
         self.assertEqual(factory.call_count, 2)
         for call in factory.call_args_list:
@@ -528,7 +535,8 @@ class PublisherTests(PipelineCase):
         self.enqueue_initial()
         self.live()
         with (
-            patch.dict(os.environ, NEWS_DATABASE_URL=self.dsn, KAFKA_BOOTSTRAP_SERVERS='test'),
+            patch.dict(os.environ, NEWS_DATABASE_URL=self.dsn, KAFKA_BOOTSTRAP_SERVERS='test',
+                       PUBLISHER_REALTIME_BATCH_SIZE='0', PUBLISHER_BACKFILL_MAX_IDLE_S='bad'),
             patch.object(publisher, 'KafkaProducer') as producer,
         ):
             publisher.run(True)
