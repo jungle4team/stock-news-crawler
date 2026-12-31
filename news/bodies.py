@@ -1,7 +1,7 @@
 """Match news listings to the publishers' own news sitemaps and article pages."""
 import html
 from news import telemetry
-from news.article_html import access_restricted, visible_text
+from news.article_html import access_restricted, drop_excluded, visible_text
 from email.utils import parsedate_to_datetime
 from news.sources import edaily
 from news.publication import listing, precision
@@ -228,13 +228,12 @@ def article_element(data, publisher, *, doc=None):
             edaily.remove_widgets(node)
         if publisher in NON_BODY_PATHS:
             for item in node.xpath(NON_BODY_PATHS[publisher]):
-                item.drop_tree()
+                drop_excluded(item)
         excluded = NON_BODY_CLASSES.get(publisher, set())
         excluded_ids = NON_BODY_IDS.get(publisher, ())
         for item in node.xpath('.//*[@class or @id]'):
             if item.get("id") in excluded_ids or excluded.intersection(item.classes):
-                # lxml keeps the following article text (tail) when dropping the subtree.
-                item.drop_tree()
+                drop_excluded(item)
     text = visible_text(node, separate_cells=publisher in SCOPED_BODIES)
     if publisher == "국민일보":
         text = text.partition("GoodNews paper ⓒ")[0].rstrip()

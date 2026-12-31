@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from news.bodies import verified_text
+from news.bodies import article_element, verified_text
 from news.direct import read_article, read_page
 from news.sources import edaily
 
@@ -28,6 +28,71 @@ WRAPPERS = {
 
 
 class ScopedBodyTests(unittest.TestCase):
+    def test_removed_inline_text_and_photo_containers(self):
+        for name, fragment, result in (
+            ("매일경제", '삼성<span class="is_blind">새 창</span>전자 주가', "삼성전자 주가"),
+            ("노컷뉴스", '삼성<a class="btn_lang">번역</a>전자 주가', "삼성전자 주가"),
+            ("국민일보", '주가 5만<span class="ad_wrap_content"></span>2000원', "주가 5만2000원"),
+            ("뉴시스", '5<span id="view_ad"></span>만', "5만"),
+            ("국민일보", '1<span class="ad_wrap_content"><img></span>2', "1\n2"),
+            ("매일경제", '1<span class="is_blind"><div>광고</div></span>2', "1\n2"),
+            ("오마이뉴스", '매출 1200<span class="omn-photo"><img>사진</span>2025년', "매출 1200\n2025년"),
+            ("노컷뉴스", '매출 1200<span class="news-image fr-img-caption">사진</span>2025년', "매출 1200\n2025년"),
+        ):
+            with self.subTest(name=name, fragment=fragment):
+                page = (HEAD + WRAPPERS[name].format(fragment + "<br>" + BODY)).encode()
+                expected = result + "\n" + BODY.strip()
+                self.assertEqual(article_element(page, name), expected)
+                self.assertEqual(read_page(page, name, TITLE), (TITLE, expected))
+                self.assertEqual(verified_text(page, BODY[:50], name), expected)
+
+    def test_center_and_hidden_inline_in_page_and_edition(self):
+        markup = '매출 1200<center>표 제목</center>2025년<br>5<span hidden>안내</span>만원<br>' + BODY
+        expected = "매출 1200\n표 제목\n2025년\n5만원\n" + BODY.strip()
+        for name in ("KBS", "이데일리"):
+            with self.subTest(name=name):
+                page = (HEAD + WRAPPERS[name].format(markup)).encode()
+                self.assertEqual(read_page(page, name, TITLE), (TITLE, expected))
+                self.assertEqual(verified_text(page, BODY[:50], name), expected)
+        self.assertEqual(edaily.body_text(markup), expected)
+
+    def test_block_boundaries_preserve_numbers_and_inline_units(self):
+        markup = ('<ul><li>1분기 매출 100</li><li>200억원 영업이익</li></ul>'
+                  '목표가는 52000<p>3분기부터 적용</p>'
+                  '단위 2025<table><tr><td>260만원</td></tr></table>'
+                  '<h4>전망 2027</h4><blockquote>30조원 규모</blockquote>'
+                  '<strong>5만</strong><span>2000</span>원 <em>-3.5</em>%<br>' + BODY)
+        expected = ('1분기 매출 100\n200억원 영업이익\n목표가는 52000\n3분기부터 적용\n'
+                    '단위 2025\n260만원\n전망 2027\n30조원 규모\n5만2000원 -3.5%\n' + BODY.strip())
+        for name, wrapper in WRAPPERS.items():
+            with self.subTest(name=name):
+                page = (HEAD + wrapper.format(markup)).encode()
+                self.assertEqual(read_page(page, name, TITLE), (TITLE, expected))
+                self.assertEqual(verified_text(page, BODY[:50], name), expected)
+        self.assertEqual(edaily.body_text(markup), expected)
+
+    def test_removed_blocks_separate_surrounding_text(self):
+        for name, widget in (
+            ("디지털데일리", '<div class="view_img"><img></div>'),
+            ("노컷뉴스", '<span class="news-image fr-img-caption">사진</span>'),
+            ("한경비즈니스", '<figure><img></figure>'),
+            ("뉴시스", '<div id="view_ad">광고</div>'),
+            ("KBS", '<aside>추천</aside>'),
+            ("KBS", '<div hidden>숨김</div>'),
+            ("이데일리", '<div id="view_ad01">광고</div>'),
+        ):
+            with self.subTest(name=name, widget=widget):
+                markup = "지난해 매출 1200" + widget + "2025년에는<br>" + BODY
+                expected = "지난해 매출 1200\n2025년에는\n" + BODY.strip()
+                page = (HEAD + WRAPPERS[name].format(markup)).encode()
+                self.assertEqual(read_page(page, name, TITLE), (TITLE, expected))
+                if name == "이데일리":
+                    self.assertEqual(edaily.body_text(markup), expected)
+
+    def test_unscoped_fallback_keeps_legacy_spacing(self):
+        page = b'<div id="articleText">1<p>2</p>3<aside>x</aside>4<li>5</li>6</div>'
+        self.assertEqual(article_element(page, "헤럴드경제"), "12\n3456")
+
     def test_rail_never_rescues_missing_short_or_ambiguous_article(self):
         for name, wrapper in WRAPPERS.items():
             for html in ("", wrapper.format(TITLE), wrapper.format(BODY) * 2):

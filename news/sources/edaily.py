@@ -5,7 +5,7 @@ from datetime import datetime
 
 from lxml.html import fromstring
 
-from news.article_html import access_restricted, visible_text
+from news.article_html import access_restricted, drop_excluded, visible_text
 
 SECTIONS = (16100, 12100, 11000, 12200, 14000, 13200)
 
@@ -34,7 +34,7 @@ def remove_widgets(node):
         if (child.get("id") in {"view_ad01", "view_ad02"}
                 or {"gg_textshow", "view_ad02"}.intersection(child.classes)
                 or (child.tag == "td" and "caption" in child.classes)):
-            child.drop_tree()  # The next paragraph can be the element's tail.
+            drop_excluded(child)
 
 
 def body_text(markup):
