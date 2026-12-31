@@ -12,6 +12,7 @@ from lxml.html import fromstring
 from psycopg.types.json import Jsonb
 
 from news import render
+from news.article_html import access_restricted
 from news.publication import listing, precision
 from news import telemetry, failures, lifetag
 from news.classification.categories import category_for, LEGACY_GROUP
@@ -156,7 +157,7 @@ def read_page(data, publisher, listed_title):
     """Return the page headline and body. Only '' (not None) allows browser recovery."""
     doc = fromstring(data.decode("utf8", "replace"))
     headline = _page_headline(doc, listed_title)
-    if not headline or re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.I):
+    if not headline or access_restricted(data):
         return None, None
     return headline, _extract_body(data, publisher, doc)
 

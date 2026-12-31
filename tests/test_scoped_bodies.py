@@ -56,7 +56,7 @@ class ScopedBodyTests(unittest.TestCase):
         for name, wrapper in WRAPPERS.items():
             with self.subTest(name=name):
                 page = (HEAD + wrapper.format(lead + "<br>" + BODY + "<br>" + end) + RAIL).encode()
-                expected = "\n".join([lead, BODY.strip(), end])
+                expected = f"{lead}\n{BODY.strip()}\n{end}"
                 with patch("news.direct.extract", return_value=BODY) as direct, \
                         patch("news.bodies.extract", return_value=BODY) as repair:
                     self.assertEqual(read_page(page, name, TITLE), (TITLE, expected))
@@ -159,8 +159,16 @@ class ScopedBodyTests(unittest.TestCase):
 
     def test_tables_and_inline_figures_are_not_photo_captions(self):
         table = '<table><tr><th>분기 매출</th><td>260만원</td></tr><tr><td>증감률</td><td>-2.5%</td></tr></table>'
-        for name in WRAPPERS:
+        for name, wrapper in WRAPPERS.items():
             with self.subTest(name=name):
                 html = '<div><span>요약</span></div><figure>' + table + '</figure>' + BODY
-                page = (HEAD + WRAPPERS[name].format(html)).encode()
+                page = (HEAD + wrapper.format(html)).encode()
                 self.assertEqual(read_article(page, name, TITLE), "요약\n분기 매출 260만원\n증감률 -2.5%\n" + BODY.strip())
+
+    def test_edaily_embedded_edition_uses_the_same_access_and_cell_rules(self):
+        markup = ('<div hidden>숨김</div><table><tr><td>120</td><td>260</td></tr></table>'
+                  '<div id="view_ad02">광고</div>' + BODY)
+        page = (HEAD + WRAPPERS['이데일리'].format(markup)).encode()
+        self.assertEqual(edaily.body_text(markup), '120 260\n' + BODY.strip())
+        self.assertEqual(edaily.body_text(markup), read_article(page, '이데일리', TITLE))
+        self.assertIsNone(edaily.body_text(markup + '<script>{"isAccessibleForFree":false}</script>'))

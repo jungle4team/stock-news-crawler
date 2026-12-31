@@ -5,6 +5,7 @@ from datetime import datetime
 
 from lxml.html import fromstring
 
+from news.article_html import access_restricted, visible_text
 
 SECTIONS = (16100, 12100, 11000, 12200, 14000, 13200)
 
@@ -37,12 +38,8 @@ def remove_widgets(node):
 
 
 def body_text(markup):
-    if not markup:
+    if not markup or access_restricted(markup.encode("utf-8")):
         return None
     doc = fromstring("<div>" + markup + "</div>")
     remove_widgets(doc)
-    for node in doc.xpath(".//script|.//style|.//iframe|.//noscript|.//form"):
-        node.drop_tree()
-    for br in doc.xpath(".//br|.//p"):
-        br.tail = "\n" + (br.tail or "")
-    return "\n".join(line.strip() for line in doc.text_content().splitlines() if line.strip())
+    return visible_text(doc, separate_cells=True)

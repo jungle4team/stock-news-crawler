@@ -1,6 +1,7 @@
 """Match news listings to the publishers' own news sitemaps and article pages."""
 import html
 from news import telemetry
+from news.article_html import access_restricted, visible_text
 from email.utils import parsedate_to_datetime
 from news.sources import edaily
 from news.publication import listing, precision
@@ -234,22 +235,14 @@ def article_element(data, publisher, *, doc=None):
             if item.get("id") in excluded_ids or excluded.intersection(item.classes):
                 # lxml keeps the following article text (tail) when dropping the subtree.
                 item.drop_tree()
-        for cell in node.xpath('.//td|.//th'):
-            cell.tail = " " + (cell.tail or "")
-        for row in node.xpath('.//tr'):
-            row.tail = "\n" + (row.tail or "")
-    for child in node.xpath(".//script|.//style|.//iframe|.//aside|.//button|.//nav|.//form|.//noscript|.//*[@hidden]"):
-        child.drop_tree()
-    for child in node.xpath(".//br|.//p|.//div|.//h2|.//h3"):
-        child.tail = "\n" + (child.tail or "")
-    text = node.text_content()
+    text = visible_text(node, separate_cells=publisher in SCOPED_BODIES)
     if publisher == "국민일보":
-        text = text.partition("GoodNews paper ⓒ")[0]
-    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
+        text = text.partition("GoodNews paper ⓒ")[0].rstrip()
+    return text
 
 
 def verified_text(data, summary, publisher=None):
-    if re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.I):
+    if access_restricted(data):
         return None
     if publisher in SCOPED_BODIES:
         return check_text(article_element(data, publisher), summary)
