@@ -229,12 +229,17 @@ def _remove_wowtv_subscriptions(node):
             link.drop_tree()
 
 
+def _body_nodes(doc, path):
+    # An inert copy must neither qualify as a body nor make a visible one ambiguous.
+    return doc.xpath(f"({path})[not(ancestor-or-self::template or ancestor-or-self::*[@hidden])]")
+
+
 def article_element(data, publisher, *, doc=None):
     if doc is None:
         doc = fromstring(data.decode("utf-8", "replace"))
-    nodes = doc.xpath(ARTICLE_PATHS[publisher])
+    nodes = _body_nodes(doc, ARTICLE_PATHS[publisher])
     if not nodes and publisher in ALTERNATE_BODIES:
-        nodes = doc.xpath(ALTERNATE_BODIES[publisher])
+        nodes = _body_nodes(doc, ALTERNATE_BODIES[publisher])
     if len(nodes) != 1:
         return None
     node = nodes[0]

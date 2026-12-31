@@ -28,6 +28,37 @@ WRAPPERS = {
 
 
 class ScopedBodyTests(unittest.TestCase):
+    def test_template_links_cannot_pad_short_body_or_match_preview(self):
+        lead = '합성 기업이 해외에 공급한 제품의 판매가 늘었다고 밝혔다. 공장 가동률도 높아지면서 수익성이 개선됐다.'
+        titles = [f'인기 기사 {i} 같은 매체에서 오늘의 주요 기사 보기 12:34' for i in range(6)]
+        rail = '<template><ul>' + ''.join(f'<li>{title}</li>' for title in titles) + '</ul></template>'
+        for name in ('디지털데일리', '이데일리'):
+            with self.subTest(name=name):
+                short = (HEAD + WRAPPERS[name].format(lead + rail)).encode()
+                self.assertIsNone(read_article(short, name, TITLE))
+                self.assertIsNone(verified_text(short, lead, name))
+                markup = rail + '바로 뒤 문장<br>' + BODY
+                page = (HEAD + WRAPPERS[name].format(markup)).encode()
+                expected = '바로 뒤 문장\n' + BODY.strip()
+                self.assertEqual(read_article(page, name, TITLE), expected)
+                self.assertEqual(verified_text(page, BODY[:50], name), expected)
+                self.assertIsNone(verified_text(page, titles[0] + titles[1], name))
+                if name == '이데일리':
+                    self.assertEqual(edaily.body_text(markup), expected)
+
+    def test_hidden_or_template_copy_cannot_be_the_article(self):
+        name = '디지털데일리'
+        wrapper = WRAPPERS[name]
+        for hidden in ('<template>' + wrapper.format(BODY) + '</template>',
+                       '<div hidden>' + wrapper.format(BODY) + '</div>',
+                       '<div hidden class="article_content">' + BODY + '</div>'):
+            for visible in ('', wrapper.format('실제 본문<br>' + BODY)):
+                with self.subTest(hidden=hidden[:30], visible=bool(visible)):
+                    page = (HEAD + hidden + visible).encode()
+                    expected = '실제 본문\n' + BODY.strip() if visible else None
+                    self.assertEqual(read_article(page, name, TITLE), expected)
+                    self.assertEqual(verified_text(page, BODY[:50], name), expected)
+
     def test_wowtv_subscription_does_not_remove_mixed_text_or_table(self):
         link = '<a href="https://www.hankyung.com/premium9?src=news"><strong>구독하기</strong></a>'
         mixed = ('<div><p>첫 문단의 임금은 260만원이다.</p>'
@@ -191,6 +222,8 @@ class ScopedBodyTests(unittest.TestCase):
         self.assertEqual(read_article(page, "KBS", TITLE), lead + "\n" + BODY.strip())
         legacy = '<div class="view_con_text">' + BODY + '</div>'
         self.assertEqual(read_article((HEAD + legacy).encode(), "KBS", TITLE), BODY.strip())
+        hidden_primary = '<template>' + primary + '</template>'
+        self.assertEqual(read_article((HEAD + hidden_primary + legacy).encode(), "KBS", TITLE), BODY.strip())
         only_mail = (HEAD + '<div id="mailHtmlContents">' + mail + '</div>').encode()
         self.assertEqual(read_page(only_mail, "KBS", TITLE), (TITLE, None))
 

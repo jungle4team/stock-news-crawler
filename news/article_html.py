@@ -27,7 +27,8 @@ def drop_excluded(node):
 
 def visible_text(node, *, separate_cells):
     """Flatten a selected article in place, preserving text after removed subtrees."""
-    for child in node.xpath(".//script|.//style|.//iframe|.//aside|.//button|.//nav|.//form|.//noscript|.//*[@hidden]"):
+    for child in node.xpath(".//script|.//style|.//iframe|.//aside|.//button|.//nav|.//form"
+                            "|.//noscript|.//template|.//*[@hidden]"):
         if separate_cells:
             drop_excluded(child)
         else:
