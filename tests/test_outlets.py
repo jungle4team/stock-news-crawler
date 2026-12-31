@@ -9,6 +9,21 @@ from news.sources.dated import rows
 
 
 class OutletTests(unittest.TestCase):
+    def test_busan_is_not_scheduled_or_retried(self):
+        from news import bodies, history, watch
+        from news.classification.sections import DEDICATED
+        from news.sources.archive import LAYOUTS, SECTIONS
+
+        name = "부산일보"
+        for outlets in (FEEDS, SECTIONS, LAYOUTS, DEDICATED, watch.SINGLE_FEEDS, bodies.ARTICLE_PATHS):
+            self.assertNotIn(name, outlets)
+        now = datetime(2026, 12, 27, tzinfo=KST)
+        self.assertNotIn(name, {row[0] for row in history.plans(now, now)})
+        db = Mock()
+        bodies.backfill(db, retry=True, publisher=name)
+        bodies.retry_urls(db, name)
+        db.execute.assert_not_called()
+
     def test_rss_dates(self):
         data = b"""<rss><channel><item><title>Stock &amp; bonds</title>
         <pubDate>Sun,27 Dec 2026 20:46:59 +0900</pubDate>

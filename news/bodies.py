@@ -29,6 +29,8 @@ from news.sources.archive import archive_entries
 WRITE_LOCK = threading.Lock()
 AGENT = "JAY-NewsCollector/1.0"
 KST = timezone(timedelta(hours=9))
+# Old, unfinished runs can still have queued work for these publishers.
+RETIRED_PUBLISHERS = ["부산일보"]
 FEEDS = {
     "에너지신문": ("www.energy-news.co.kr", "/sitemap.xml"),
     "연합인포맥스": ("news.einfomax.co.kr", "/sitemap.xml"),
@@ -36,7 +38,6 @@ FEEDS = {
     "스포츠서울": ("www.sportsseoul.com",),
     "경향신문": ("www.khan.co.kr",),
     "노컷뉴스": ("www.nocutnews.co.kr",),
-    "부산일보": ("www.busan.com",),
     "YTN": ("www.ytn.co.kr",),
     "연합뉴스TV": ("www.yonhapnewstv.co.kr",),
     "시대신문": ("www.sidae.com", "/sitemap/www/economy.xml", "/sitemap/www/industry.xml",
@@ -495,6 +496,8 @@ def collect(db, publisher, rows):
 
 
 def backfill(db, retry=False, publisher=None):
+    if publisher is not None and publisher not in FEEDS:
+        return
     selected = [publisher] if publisher else list(FEEDS)
     groups = defaultdict(list)
     if publisher is None:
@@ -517,6 +520,8 @@ def backfill(db, retry=False, publisher=None):
 
 def retry_urls(db, publisher):
     """Recheck known original links after updating a publisher extractor."""
+    if publisher is not None and publisher not in FEEDS:
+        return
     names = [publisher] if publisher else list(ARTICLE_PATHS)
     for name in names:
         rows = db.execute('''SELECT id, summary, content_url FROM news.news_articles

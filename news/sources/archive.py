@@ -12,7 +12,6 @@ SECTIONS = {
         "industry", "finance", "economy-general", "it-electronic", "auto",
         "market-trend", "real_estate", "venture-job")],
     "노컷뉴스": ["/news/industry?page={}", "/news/economy?page={}"],
-    "부산일보": [f"/economy/{desk}/?page={{}}" for desk in ("corpo", "secur", "finance")],
     "YTN": ["/news/list.php?mcd=0102&page={}"],
     "연합뉴스TV": ["/news?ct=3&pageNo={}", "/news?ct=11&pageNo={}"],
     "뉴스웨이": ["/stock", "/industry", "/economy", "/finance"],
@@ -55,7 +54,6 @@ SECTIONS = {
 LAYOUTS = {
     "한경비즈니스": ('//h3[@class="news-tit"]/a[@href]', '../../p[@class="date"]'),
     "경향신문": ('//div/a[@title][contains(@href,"/article/")]', '../p[@class="date"]'),
-    "부산일보": ('//li/p[@class="title"]/a[@href]', '../../p[@class="date"]'),
     "YTN": ('//div[@class="text_area"]/div[@class="title"]/a[@href]', '../../div[@class="info"]/div[@class="date"]'),
     "연합뉴스TV": ('//*[contains(@class,"article-webzine")]//div[@class="item-body"]/a[@class="title"]', '../span[@class="date"]'),
     "스포츠서울": ('//div[@class="card-body"]/h2/a[@href]', '../../div[@class="meta"]/p[@class="date"]'),
