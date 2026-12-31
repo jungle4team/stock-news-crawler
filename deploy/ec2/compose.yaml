@@ -5,7 +5,7 @@ x-logs: &logs
   options: {max-size: "10m", max-file: "3"}
 
 x-worker: &worker
-  image: ${COMPOSE_PROJECT_NAME:-jay-collector}-worker:local
+  image: ${JAY_WORKER_IMAGE:-${COMPOSE_PROJECT_NAME:-jay-collector}-worker:local}
   profiles: [manual]
   pull_policy: never
   depends_on:

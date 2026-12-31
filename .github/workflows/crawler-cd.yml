@@ -1,0 +1,113 @@
+name: Crawler CD
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: "검증 후 운영 EC2의 크롤러 이미지까지 교체"
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: stock-news-crawler-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Check current main and its successful CI release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.ci.outputs.run }}
+      artifact: ${{ steps.ci.outputs.artifact }}
+      digest: ${{ steps.release.outputs.digest }}
+    steps:
+      - name: Resolve only this repository's latest main push
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = jungle4team/stock-news-crawler
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/crawler-ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0]')
+          jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+            .event=="push" and .head_branch=="main" and .head_sha==$sha and
+            .head_repository.full_name==$repo and .status=="completed" and .conclusion=="success"
+          ' <<< "$run" >/dev/null || { echo 'Successful main CI required.' >&2; exit 1; }
+          echo "run=$(jq -r .id <<< "$run")" >> "$GITHUB_OUTPUT"
+          echo "artifact=crawler-$GITHUB_SHA-$(jq -r .run_attempt <<< "$run")" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.ci.outputs.run }}
+          name: ${{ steps.ci.outputs.artifact }}
+          path: ${{ runner.temp }}/release
+      - name: Check archive and revision
+        id: release
+        run: |
+          set -euo pipefail
+          digest=$(python3 deploy/ec2/release.py "$RUNNER_TEMP/release" "$GITHUB_SHA")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Verified revision $GITHUB_SHA • SHA-256 $digest" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Update only the crawler on the prepared EC2
+    needs: verify
+    if: inputs.deploy && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: crawler-production
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      CRAWLER_BUCKET: ${{ vars.CRAWLER_BUCKET }}
+      CRAWLER_INSTANCE_ID: ${{ vars.CRAWLER_INSTANCE_ID }}
+      DIGEST: ${{ needs.verify.outputs.digest }}
+    steps:
+      - name: Require explicit activation and check main again after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENABLED: ${{ vars.CRAWLER_CD_ENABLED }}
+          ROLE: ${{ vars.CRAWLER_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          test "$ENABLED" = true || { echo "Crawler deployment is disabled." >&2; exit 1; }
+          : "${ROLE:?}" "${AWS_REGION:?}" "${CRAWLER_BUCKET:?}" "${CRAWLER_INSTANCE_ID:?}" "${DIGEST:?}"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.run }}
+          name: ${{ needs.verify.outputs.artifact }}
+          path: ${{ runner.temp }}/release
+      - name: Bind deployment to the approved bytes
+        run: test "$(python3 deploy/ec2/release.py "$RUNNER_TEMP/release" "$GITHUB_SHA")" = "$DIGEST"
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.CRAWLER_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: crawler-${{ github.run_id }}
+      - name: Transfer and wait for EC2 verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          unset GH_TOKEN
+          bash deploy/ci/send.sh "$RUNNER_TEMP/release/release.tar.gz" "$GITHUB_SHA" "$DIGEST"

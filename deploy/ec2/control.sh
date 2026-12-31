@@ -70,6 +70,7 @@ case "$1" in
   preflight)
     [[ -x /usr/bin/docker && ! -e .env && ! -e compose.override.yaml &&
        ! -e compose.override.yml && -z ${COMPOSE_FILE:-} && -z ${DOCKER_HOST:-} &&
+       -z ${JAY_WORKER_IMAGE:-} &&
        -z ${COMPOSE_PROFILES:-} && ${COMPOSE_PROJECT_NAME:-jay-collector} == jay-collector ]] || {
       echo 'Use standard Docker Engine with no local Compose overrides.' >&2; exit 1;
     }
@@ -92,6 +93,7 @@ case "$1" in
     systemctl list-units --all --no-pager 'jay-job@*.service'
     docker ps -a --filter label=com.docker.compose.project=jay-collector --format '{{.Names}}  {{.Status}}'
     if [[ -s private/verified ]]; then
+      docker image inspect jay-collector-worker:local --format 'Worker {{.Id}}'
       docker compose exec -T db psql -X -q -v ON_ERROR_STOP=1 -U jay_crawler -d stock <health.sql
     fi
     exit 0 ;;

@@ -1,6 +1,7 @@
 **
 !requirements.txt
 !requirements-publisher.txt
+!requirements-s3.txt
 !crawler.py
 !continue_history.py
 !history.py

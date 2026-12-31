@@ -14,9 +14,12 @@ mkdir -p "$dest/release/deploy/ec2"
 git archive "$rev" news macro disclosure pipeline crawler.py history.py continue_history.py \
   categories.py monitor.py monitor.html requirements.txt requirements-publisher.txt \
   schema.sql history.sql | tar -xf - -C "$dest/release"
+if git cat-file -e "$rev:requirements-s3.txt" 2>/dev/null; then
+  git show "$rev:requirements-s3.txt" >"$dest/release/requirements-s3.txt"
+fi
 cd deploy/ec2
 for item in Dockerfile Dockerfile.dockerignore compose.yaml archive.py run.py smoke.py \
-    verify.sql manifest.sql health.sql prepare.sh export.sh control.sh README.md \
+    release.py update.py verify.sql manifest.sql health.sql prepare.sh export.sh control.sh README.md \
     jay-job@.service jay-news.timer jay-dart-daily.timer jay-macro.timer \
     jay-restart.conf jay-monitor.conf; do
   [[ -f "$item" && ! -L "$item" ]]

@@ -4,18 +4,18 @@
 
 ## 1. AWS 없이 로컬에서 검증
 
-저장소 루트에서 실행한다. Python 3.9 이상, Bash, Git 이력에 있는 `bab6dd6`, OpenSSL, Docker Engine과 Compose 플러그인이 필요하다. 처음에는 공개 이미지와 Python 패키지를 내려받는다. 리허설의 DB와 작업 컨테이너는 외부 수집망에 연결하지 않는다.
+저장소 루트에서 실행한다. Python 3.9 이상, Bash, Git main 이력에 있는 `3e29ea3`, OpenSSL, Docker Engine과 Compose 플러그인이 필요하다. 처음에는 공개 이미지와 Python 패키지를 내려받는다. 리허설의 DB와 작업 컨테이너는 외부 수집망에 연결하지 않는다.
 
 ```bash
 git rev-parse HEAD
-bash deploy/ec2/rehearse.sh
 bundle="$(mktemp -d)/bundle"
-bash deploy/ec2/package.sh "$bundle"
+bash deploy/ec2/rehearse.sh "$bundle"
+python3 deploy/ec2/release.py "$bundle" "$(git rev-parse HEAD)"
 ```
 
 - `rehearse.sh`는 임시 PG17에 구버전 스키마와 합성 데이터만 넣는다. 백업 손상 거부, 복원 전후 대조, 중복 설치·무단 실행 차단, 뉴스·공시 재저장과 롤백, 대시보드 API, 기존 Outbox·공시 한도 재복원을 검증한다. 종료 시 이 테스트가 만든 임시 자원만 정리한다.
 - `package.sh`는 **현재 HEAD의 애플리케이션 코드**와 현재 작업 트리의 지정된 배포 파일을 묶는다. `REVISION`은 앱 커밋이다. 같은 앱 커밋에서 배포 파일이 바뀌면 아카이브 체크섬도 달라질 수 있다. `release.tar.gz`와 `release.sha256`만 코드 전송에 사용한다. DB, 실제 ZIP, 로그, 설정 키, Git 이력은 포함하지 않는다.
-- 배포 기본값은 브라우저 복구 비활성, ZIP은 서버 디스크 보관이다. Kafka 브로커·AI 워커·S3 연동은 이번 배포 범위에서 제외한다.
+- 배포 기본값은 브라우저 복구 비활성, ZIP은 서버 디스크 보관이다. Kafka 브로커·AI 워커·공시 ZIP의 S3 전환은 별도 작업이다. 운영 업데이트에 쓰는 코드 전송 버킷은 공시 저장소와 독립적이다.
 
 ## 2. 이관 전 서버 준비
 

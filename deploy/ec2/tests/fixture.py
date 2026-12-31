@@ -17,11 +17,13 @@ def create(root):
     raw = path.read_bytes()
     (data / "kr.jay.stock-news.dart-20261228.last").write_text("2026-12-29", encoding="ascii")
 
-    # These tables are present at bab6dd6, before pipeline.* and intraday reservations.
+    # Main at 3e29ea3 (#12), immediately before the news Outbox merge (#18).
     with (root / "fixture.sql").open("x", encoding="utf-8") as sql:
         sql.write(f"""DO $fixture$
 BEGIN
     IF to_regclass('pipeline.outbox') IS NOT NULL
+       OR to_regclass('pipeline.snapshots') IS NOT NULL
+       OR to_regclass('disclosure.api_usage') IS NOT NULL
        OR EXISTS (SELECT FROM news.news_articles)
        OR EXISTS (SELECT FROM news.history_runs)
        OR EXISTS (SELECT FROM disclosure.filings)
