@@ -66,6 +66,7 @@ class NewsOutboxTests(PipelineCase):
         bodies.persist(self.db, [('saved', 'hello', 'a', True, 1)])
         for url in ('b', 'c'):
             self.assertEqual(self.collect_history(url, text), 'saved')
+        self.assertEqual(self.one('SELECT count(collected_at) FROM pipeline.snapshots'), 3)
         self.assertEqual(
             self.db.execute("""SELECT source,collection_mode,processing_mode
             FROM pipeline.outbox ORDER BY document_id""").fetchall(),
@@ -171,6 +172,7 @@ class NewsOutboxTests(PipelineCase):
             (self.now, text[:60]),
         )
         self.live(text)
+        self.assertIsNotNone(self.one('SELECT collected_at FROM pipeline.snapshots'))
         self.assertEqual(
             self.db.execute("""SELECT source,document_id,collection_mode,processing_mode
             FROM pipeline.outbox""").fetchall(),

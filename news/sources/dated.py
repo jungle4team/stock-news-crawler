@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 from urllib.parse import urljoin
 
 from lxml.html import fromstring
+from news.publication import listing, precision
 from news.sources.archive import headlines
 from news.classification.sections import listing_label
 
@@ -20,13 +21,15 @@ DATED = {
 }
 
 
-def rows(name, origin, data):
+def rows(name, origin, data, *, times=None):
     if name == "연합뉴스TV":
         for link, heading, stamp in headlines(name, data):
             url = urljoin(origin, link.get("href"))
             if url.startswith(origin + "/"):
-                yield (heading.text_content().strip(),
-                       datetime.fromisoformat(stamp.text_content().strip()).replace(tzinfo=KST), url)
+                raw = stamp.text_content().strip()
+                yield listing(heading.text_content().strip(),
+                              datetime.fromisoformat(raw).replace(tzinfo=KST), url,
+                              times, 'LISTING', precision(raw))
         return
     doc = fromstring(data.decode("utf8", "replace"))
     if name == "더팩트":
@@ -46,17 +49,17 @@ def rows(name, origin, data):
             continue
         url = urljoin(origin, item.get("href"))
         if url.startswith(origin + "/") and title.strip():
-            yield title.strip(), dt, url
+            yield listing(title.strip(), dt, url, times, 'LISTING', precision(stamp))
 
 
-def dated_entries(site, name, days, *, since=None, hints=None):
+def dated_entries(site, name, days, *, since=None, hints=None, times=None):
     for day in sorted(days, reverse=True):
         for pattern in DATED[name]:
             seen = set()
             for page in range(1, 101):
                 path = pattern.format(day=day, page=page, offset=20*(page-1))
                 data = site.get(site.origin + path)
-                entries = [(t,s,u) for t,s,u in rows(name,site.origin,data)
+                entries = [(t,s,u) for t,s,u in rows(name,site.origin,data,times=times)
                            if s.date() == day and u not in seen]
                 if not entries:
                     break

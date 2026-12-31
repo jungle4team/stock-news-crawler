@@ -12,6 +12,7 @@ from lxml.html import fromstring
 from psycopg.types.json import Jsonb
 
 from news import render
+from news.publication import listing, precision
 from news import telemetry, failures, lifetag
 from news.classification.categories import category_for, LEGACY_GROUP
 from news.sources.dated import DATED, dated_entries
@@ -24,7 +25,7 @@ from news.classification.sections import DEDICATED, EXTRA_FEEDS, EXTRA_LISTS, ar
 ERRORS = (requests.RequestException, ValueError, PermissionError, etree.LxmlError)
 
 
-def listings(site, name, now, hints=None):
+def listings(site, name, now, hints=None, times=None):
     def tagged(path, rows):
         label = listing_label(name, path)
         for row in rows:
@@ -34,7 +35,7 @@ def listings(site, name, now, hints=None):
 
     if name in DATED:
         cutoff = now - timedelta(days=1)
-        for item in dated_entries(site, name, [now.date(), cutoff.date()], since=cutoff, hints=hints):
+        for item in dated_entries(site, name, [now.date(), cutoff.date()], since=cutoff, hints=hints, times=times):
             if name != "더팩트" or re.match(r"https://news[.]tf[.]co[.]kr/read/(economy|world|ptoday|entertain|it|science|culture)/", item[2]):
                 yield item
         return
@@ -47,7 +48,7 @@ def listings(site, name, now, hints=None):
         try:
             data = site.get(site.origin + path)
             if data is not None:  # 304 does not cancel previously queued work.
-                yield from tagged(path, feed_entries(data))
+                yield from tagged(path, feed_entries(data, times=times))
         except ERRORS as exc:
             print(name, "feed", path, repr(exc)[:100], flush=True)
     if not paths or name in EXTRA_LISTS:
@@ -64,7 +65,7 @@ def listings(site, name, now, hints=None):
                     if site.stopped:
                         return
                     break
-                rows = list(section_rows(site, name, page, now))
+                rows = list(section_rows(site, name, page, now, times=times))
                 if not rows or rows == previous:
                     break
                 yield from tagged(pattern, rows)
@@ -73,40 +74,45 @@ def listings(site, name, now, hints=None):
                 previous = rows
 
 
-def section_rows(site, name, page, now):
+def section_rows(site, name, page, now, *, times=None):
     for link, title, stamp in headlines(name, page):
         raw = stamp.text_content()
+        source = 'LISTING'
         if name == "연합뉴스":
+            source = 'LISTING_INFERRED_YEAR'
             year = re.search(r"/AKR(\d{4})(\d{2})", link.get("href"))
             if not year:
                 continue
             rollover = year[2] == "12" and raw.strip().startswith("01-")
             raw = f"{int(year[1])+rollover}-{raw.strip()}"
             link.set("href", link.get("href").split("?")[0])
-        match = re.search(r"(\d{4}[.-]\d{2}[.-]\d{2}).*?(\d{2}:\d{2})",
+        match = re.search(r"(\d{4}[.-]\d{2}[.-]\d{2}).*?(\d{2}:\d{2}(?::\d{2})?)",
                           raw, re.S)
         if name == "데일리안" and not match and "전" in stamp.text_content():
-            yield title.text_content().strip(), now, urljoin(site.origin, link.get("href"))
+            yield listing(title.text_content().strip(), now, urljoin(site.origin, link.get("href")),
+                          times, 'RELATIVE', 'ESTIMATED')
         if match:
             date = datetime.fromisoformat(match[1].replace(".", "-") + "T" + match[2])
-            yield (title.text_content().strip(), date.replace(tzinfo=KST),
-                   urljoin(site.origin, link.get("href")))
+            yield listing(title.text_content().strip(), date.replace(tzinfo=KST),
+                          urljoin(site.origin, link.get("href")), times, source, precision(match[2]))
 
 
 def enqueue(db, site, name, now):
     entries = {}
     hints = {}
-    for title, stamp, url in listings(site, name, now, hints):
+    times = {}
+    for title, stamp, url in listings(site, name, now, hints, times):
         if not url.startswith(site.origin + "/") or not now-timedelta(days=1) <= stamp <= now:
             continue
         key = normalize(title)
-        entries[url] = (url, name, title, key, stamp)
+        entries[url] = (url, name, title, key, stamp, *times.get((url, stamp), (None, None)))
     if entries:
         with db.transaction(), db.cursor() as cur:
             # A URL seen in a mixed feed may later appear on a dedicated desk.
             cur.executemany("""INSERT INTO news.publisher_queue AS queue
-                     (url,publisher,title,title_key,published_at,listing_section)
-                     VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (url) DO UPDATE
+                     (url,publisher,title,title_key,published_at,published_at_source,
+                      published_at_precision,listing_section)
+                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (url) DO UPDATE
                      SET next_try=now(),status='pending',error=NULL,attempts=0,processed_at=NULL,reused=NULL,
                          listing_section=EXCLUDED.listing_section
                      WHERE queue.article_id IS NULL AND queue.publisher=EXCLUDED.publisher AND (
@@ -197,7 +203,10 @@ def _existing_article(db, name, url, title, stamp, body):
     return matches[0] if len(matches) == 1 else None
 
 
-def store_article(db, name, url, title, stamp, body, section, *, rendered=False):
+def store_article(db, name, url, title, stamp, body, section,
+                  time_source=None, time_precision=None, *, rendered=False):
+    # Record acquisition before a row lock or another DB operation can delay storage.
+    collected_at = datetime.now(KST)
     with db.transaction():
         existing = _existing_article(db, name, url, title, stamp, body)
         # A listing timestamp may differ from the article page. Keep the stored
@@ -207,8 +216,13 @@ def store_article(db, name, url, title, stamp, body, section, *, rendered=False)
             db.execute("""UPDATE news.news_articles SET content=%s,content_url=%s,
                 title=CASE WHEN source='PUBLISHER' THEN %s ELSE title END,
                 publisher=CASE WHEN source='PUBLISHER' THEN %s ELSE publisher END,
-                content_status='saved',content_checked_at=now(),content_fetched_at=now()
-                WHERE id=%s""", (body,url,title,name,article_id))
+                published_at_source=CASE WHEN source='PUBLISHER' AND published_at=%s
+                    THEN COALESCE(%s,published_at_source) ELSE published_at_source END,
+                published_at_precision=CASE WHEN source='PUBLISHER' AND published_at=%s AND %s::text IS NOT NULL
+                    THEN %s ELSE published_at_precision END,
+                content_status='saved',content_checked_at=now(),content_fetched_at=%s
+                WHERE id=%s""", (body,url,title,name,stamp,time_source,stamp,time_source,time_precision,
+                                  collected_at,article_id))
         else:
             reused = False
             metadata = dict(title=title, url=url, section=section, published_at=stamp.isoformat())
@@ -216,14 +230,15 @@ def store_article(db, name, url, title, stamp, body, section, *, rendered=False)
                 metadata["renderer"] = "crawl4ai"
             article_id = db.execute("""INSERT INTO news.news_articles
                 (source,external_id,title,publisher,url,published_at,raw_data,
-                 content,content_url,content_status,content_checked_at,content_fetched_at)
-                VALUES ('PUBLISHER',%s,%s,%s,%s,%s,%s,%s,%s,'saved',now(),now())
+                 published_at_source,published_at_precision,content,content_url,content_status,
+                 content_checked_at,content_fetched_at)
+                VALUES ('PUBLISHER',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'saved',now(),%s)
                 ON CONFLICT (source,external_id) DO UPDATE SET crawled_at=now(),
                     title=excluded.title,publisher=excluded.publisher,
                     content=excluded.content,content_url=excluded.content_url,content_status='saved',
-                    content_checked_at=now(),content_fetched_at=now() RETURNING id""",
+                    content_checked_at=now(),content_fetched_at=excluded.content_fetched_at RETURNING id""",
                 (url,title,name,url,stamp,Jsonb(metadata),
-                 body,url)).fetchone()[0]
+                 time_source,time_precision,body,url,collected_at)).fetchone()[0]
         if section != LEGACY_GROUP:
             db.execute("""UPDATE news.news_articles
                 SET original_category=COALESCE(original_category,%s),
@@ -290,7 +305,7 @@ def retry_empty(db, site, pending, counts):
     """Run the browser pass after this outlet's ordinary articles are saved."""
     pages = {url: record[0] for url, record in pending.items()}
     rendered = asyncio.run(render.render_batch(site, pages))
-    for url, (_, title, stamp, hint) in pending.items():
+    for url, (_, title, stamp, hint, *timing) in pending.items():
         data = rendered.get(url)
         if data:
             try:
@@ -299,7 +314,7 @@ def retry_empty(db, site, pending, counts):
             except ERRORS:
                 body = None
             if body:
-                store_article(db, render.OUTLET, url, headline, stamp, body, section, rendered=True)
+                store_article(db, render.OUTLET, url, headline, stamp, body, section, *timing, rendered=True)
                 counts["saved"] += 1
                 counts["rendered"] += 1
                 continue
@@ -326,7 +341,8 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
             limit = 100 if drain else 40
             if live_site is not None and live_site.feed:
                 limit = 8  # Bound the time spent on stale URLs before the next feed check.
-            jobs = db.execute("""SELECT url,title,published_at,listing_section FROM news.publisher_queue
+            jobs = db.execute("""SELECT url,title,published_at,listing_section,
+                published_at_source,published_at_precision FROM news.publisher_queue
                 WHERE publisher=%s AND article_id IS NULL AND next_try<=now()
                 ORDER BY published_at DESC, next_try LIMIT %s""", (name, limit)).fetchall()
             if len(jobs) == limit:
@@ -334,7 +350,7 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
             pending = {}
             if jobs and name == lifetag.FN:
                 lifetag.refresh(db, "live")
-            for url, title, stamp, hint in jobs:
+            for url, title, stamp, hint, *timing in jobs:
                 if name == lifetag.FN and lifetag.matches(db, title, stamp, hint):
                     db.execute("""UPDATE news.publisher_queue SET processed_at=clock_timestamp(),status='no_section_match',
                         error=NULL,next_try=NULL WHERE url=%s""", (url,))
@@ -345,7 +361,7 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
                     data = site.get(url)
                     section = article_section(name, url, data, hint)
                     if name == "데일리안":
-                        stamp = published_time(data, stamp)
+                        stamp, *timing = published_time(data, stamp, *timing)
                     if not section:
                         counts["no_section_match"] += 1
                         db.execute("""UPDATE news.publisher_queue SET processed_at=clock_timestamp(),status='no_section_match',error=NULL,
@@ -353,12 +369,12 @@ def process_outlet(connect, name, *, drain=False, browser=True, live_site=None):
                         continue
                     headline, body = read_page(data, name, title)
                     if body:
-                        store_article(db, name, url, headline, stamp, body, section)
+                        store_article(db, name, url, headline, stamp, body, section, *timing)
                         counts["saved"] += 1
                         continue
                     if (body == "" and browser and name == render.OUTLET
                             and len(pending) < render.MAX_PAGES):
-                        pending[url] = (data, title, stamp, hint)
+                        pending[url] = (data, title, stamp, hint, *timing)
                         continue
                     status = "unverified"
                 except ERRORS as exc:

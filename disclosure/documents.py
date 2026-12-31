@@ -19,16 +19,22 @@ URL = 'https://opendart.fss.or.kr/api/document.xml'
 KST = ZoneInfo('Asia/Seoul')
 
 
+# Bytes supplied directly to save() are verified now. Explicit None denotes
+# a recovered archive whose original acquisition time is unknown.
+_FRESH_BYTES = object()
+
+
 class StopDownload(Exception):
     pass
 
 
 def download(session, key, number, path):
+    """Return bytes, error and time of verification for a new network response."""
     if path.exists():
         data = path.read_bytes()
         try:
             validate(data, number)
-            return data, None
+            return data, None, None  # Interrupted write. Original acquisition time unknown.
         except INVALID:
             pass  # Fetch a replacement without overwriting the damaged file.
     error = 'network'
@@ -52,7 +58,7 @@ def download(session, key, number, path):
             match = re.search(rb'<status>\s*(\d{3})\s*</status>', data[:4096])
             error = match[1].decode() if match else 'unexpected_response'
             if error in ('013', '014'):
-                return None, error
+                return None, error, None
             if error not in ('800', '900', 'unexpected_response'):
                 raise StopDownload('OpenDART ' + error)
             continue
@@ -61,28 +67,35 @@ def download(session, key, number, path):
         except INVALID:
             error = 'bad_zip'
             continue
+        collected_at = datetime.now(KST)
         if not path.exists():
             install(path, data)
-        return data, None
-    return None, error
+        return data, None, collected_at
+    return None, error, None
 
 
-def capture(db, number, route):
-    row = db.execute("""SELECT collection_mode,input FROM disclosure.archive_candidates
-                        WHERE filing_id=%s""", (number,)).fetchone()
+def capture(db, number, route, collected_at=None):
+    row = db.execute("""SELECT d.collection_mode,d.input,
+                        CASE WHEN f.published_at IS NOT NULL THEN f.published_at_source END,
+                        CASE WHEN f.published_at IS NOT NULL THEN f.published_at_precision END
+                        FROM disclosure.archive_candidates d
+                        JOIN disclosure.filings f ON f.source='DART' AND f.filing_id=d.filing_id
+                        WHERE d.filing_id=%s""", (number,)).fetchone()
     if not row:
         raise ValueError('no saved archive candidate')
-    mode, body = row
+    mode, body, source, precision = row
     verify(ROOT, number, body)
-    db.execute("SELECT pipeline.capture('DART',%s,%s,%s,%s)",
-               (number, mode, Jsonb(body), route))
+    db.execute("SELECT pipeline.capture('DART',%s,%s,%s,%s,%s,%s,%s)",
+               (number, mode, Jsonb(body), route, collected_at, source, precision))
 
 
-def save(db, number, path, data, error, *, mode='BACKFILL'):
+def save(db, number, path, data, error, collected_at=_FRESH_BYTES, *, mode='BACKFILL'):
     status = 'saved' if data else ('missing' if error in ('013', '014') else 'retry')
     digest = None
     if data:
         validate(data, number)
+        if collected_at is _FRESH_BYTES:
+            collected_at = datetime.now(KST)
         digest = hashlib.sha256(data).hexdigest()
         base = ROOT / 'data' / 'dart'
         if (not re.fullmatch('[0-9]{14}', number) or path.name != number + '.zip'
@@ -121,7 +134,7 @@ def save(db, number, path, data, error, *, mode='BACKFILL'):
         """, (number, status, str(path.relative_to(ROOT)) if data else None,
               len(data) if data else None, digest, error, mode if data else None))
         if data:
-            capture(db, number, mode)
+            capture(db, number, mode, collected_at)
     return status
 
 
@@ -158,8 +171,8 @@ def run(db, session, end, limit, key, *, start=None, prioritize_from=None, realt
         path = ROOT / 'data' / 'dart' / day.isoformat() / (number + '.zip')
         if not path.resolve().is_relative_to((ROOT / 'data' / 'dart').resolve()):
             raise StopDownload('invalid archive destination')
-        data, error = download(session, key, number, path)
-        status = save(db, number, path, data, error)
+        data, error, collected_at = download(session, key, number, path)
+        status = save(db, number, path, data, error, collected_at)
         counts[status] += 1
         if i % 100 == 0 or error or i == len(pending):
             print(datetime.now(KST), number, counts, error or '', flush=True)
@@ -182,7 +195,7 @@ def recover(db, number, digest, mode):
                 continue
             data = candidate.read_bytes()
             if hashlib.sha256(data).hexdigest() == digest:
-                return save(db, number, path, data, None, mode=mode)
+                return save(db, number, path, data, None, collected_at=None, mode=mode)
         raise ValueError('no matching local archive')
 
 

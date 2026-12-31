@@ -2,6 +2,8 @@
 
 [공통 계약 v1](document-pipeline-v1/README.md)의 2·3·5절을 따른다. PostgreSQL 14 이상, Python 3.11 이상을 사용한다. 신규 수집 전에 루트의 schema.sql을 적용한다. 과거 수집에는 history.sql도 적용한다.
 
+발행 시각과 버전별 수집 시각을 구분하는 방법은 [시각의 의미와 시점 조회](version-times.md)를 참고한다.
+
 ## 격리 검증
 
 ```sh

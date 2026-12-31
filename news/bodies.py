@@ -3,6 +3,7 @@ import html
 from news import telemetry
 from email.utils import parsedate_to_datetime
 from news.sources import edaily
+from news.publication import listing, precision
 from news.sources.press_search import SEARCH, lookup
 from news.sources.dated import DATED, dated_entries
 import json
@@ -98,18 +99,20 @@ def normalize(text):
     return re.sub(r"[\W_]", "", unicodedata.normalize("NFKC", html.unescape(text))).lower()
 
 
-def feed_entries(data):
+def feed_entries(data, *, times=None):
     parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=True)
     root = etree.fromstring(data, parser)
     if root is not None and root.tag == "rss":
         for entry in root.findall("./channel/item"):
             try:
-                stamp = parsedate_to_datetime(entry.findtext("pubDate", ""))
+                raw = entry.findtext("pubDate", "")
+                stamp = parsedate_to_datetime(raw)
             except (TypeError, ValueError, OverflowError):
                 continue
             if stamp.tzinfo and entry.findtext("title") and entry.findtext("link"):
-                yield (html.unescape(entry.findtext("title")).strip(),
-                       stamp.astimezone(KST), entry.findtext("link").strip())
+                yield listing(html.unescape(entry.findtext("title")).strip(),
+                              stamp.astimezone(KST), entry.findtext("link").strip(),
+                              times, 'RSS', precision(raw))
         return
     if root is None or etree.QName(root).localname != 'urlset':
         raise ValueError("Invalid sitemap")
@@ -122,7 +125,8 @@ def feed_entries(data):
         except ValueError:
             continue
         if title and date.tzinfo:
-            yield html.unescape(title).strip(), date.astimezone(KST), url
+            yield listing(html.unescape(title).strip(), date.astimezone(KST), url,
+                          times, 'SITEMAP', precision(stamp))
 
 
 def read_feed(data):
@@ -337,12 +341,15 @@ class Publisher:
 
 
 def persist(db, changes):
+    collected_at = datetime.now(KST)
     with WRITE_LOCK, db.transaction(), db.cursor() as cur:
         cur.execute("SET LOCAL pipeline.processing_mode='BACKFILL'")
         cur.executemany("""UPDATE news.news_articles SET content_status=%s,
             content=%s, content_url=%s, content_checked_at=now(),
-            content_fetched_at=CASE WHEN %s THEN now() END
-            WHERE id=%s AND content IS NULL""", changes)
+            content_fetched_at=%s
+            WHERE id=%s AND content IS NULL""",
+            [(status, text, url, collected_at if saved else None, article_id)
+             for status, text, url, saved, article_id in changes])
 
 
 def nearby(index, key, day):

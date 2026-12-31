@@ -30,20 +30,22 @@ class DocumentsTests(unittest.TestCase):
 
     def test_reuse_after_interruption(self, sleep):
         self.response.content = archive('123')
-        self.assertEqual(self.fetch(), (self.response.content, None))
+        data, error, acquired = self.fetch()
+        self.assertEqual((data, error), (self.response.content, None))
+        self.assertIsNotNone(acquired.tzinfo)
         self.assertEqual(self.path.read_bytes(), self.response.content)
-        self.assertEqual(self.fetch(), (self.response.content, None))
+        self.assertEqual(self.fetch(), (self.response.content, None, None))
         self.session.get.assert_called_once()
 
     def test_wrong_id_or_truncated(self, sleep):
         for data in (archive('456'), archive('123')[:-10]):
             self.response.content = data
-            self.assertEqual(self.fetch(), (None, 'bad_zip'))
+            self.assertEqual(self.fetch(), (None, 'bad_zip', None))
             self.assertFalse(self.path.exists())
 
     def test_missing(self, sleep):
         self.response.content = b'<result><status>014</status></result>'
-        self.assertEqual(self.fetch(), (None, '014'))
+        self.assertEqual(self.fetch(), (None, '014', None))
         self.assertFalse(self.path.exists())
 
     def test_quota_stops_immediately(self, sleep):

@@ -23,9 +23,9 @@ class HistoryTests(unittest.TestCase):
 
     def test_metadata(self):
         data = b'<meta property="og:title" content="Title"><meta property="article:modified_time" content="2027-01-01">'
-        self.assertEqual(metadata(data, None, None), ("Title", None))
+        self.assertEqual(metadata(data, None, None), ("Title", None, None, None))
         data += b'<meta property="article:published_time" content="2026-11-01T12:00:00+09:00">'
-        self.assertEqual(metadata(data, None, None), ("Title", self.start))
+        self.assertEqual(metadata(data, None, None), ("Title", self.start, "ARTICLE_META", "SECOND"))
 
     def test_archive_date_filter(self):
         data = b'<a class="news" href="/endPage.do"><span class="date">2026.11.01 12:00</span></a>'

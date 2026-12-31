@@ -50,9 +50,10 @@ class DartOutboxTests(DartCase):
         self.assertTrue(path.exists())
         self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
         session = Mock()
-        recovered, error = documents.download(session, 'test', doc, path)
+        recovered, error, acquired = documents.download(session, 'test', doc, path)
         session.get.assert_not_called()
-        documents.save(self.db, doc, path, recovered, error)
+        documents.save(self.db, doc, path, recovered, error, acquired)
+        self.assertIsNone(self.one('SELECT collected_at FROM pipeline.snapshots'))
         changed = io.BytesIO()
         with zipfile.ZipFile(changed, 'w') as z:
             z.writestr(doc + '.xml', '<changed/>')
@@ -67,6 +68,7 @@ class DartOutboxTests(DartCase):
         self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 2)
         latest = self.root / self.one('SELECT file_path FROM disclosure.documents')
         self.assertEqual(latest.read_bytes(), changed.getvalue())
+        self.assertEqual(self.one('SELECT count(collected_at) FROM pipeline.snapshots'), 0)
 
     def run_batch(self, end, *, daily_run=True, limit=10):
         kwargs = {}
@@ -113,7 +115,7 @@ class DartOutboxTests(DartCase):
         end = self.now.date()
         self.run_batch(end, limit=0)
         self.assertEqual(self.one('SELECT count(*) FROM disclosure.documents'), 0)
-        with patch.object(documents, 'download', return_value=(None, 'network')):
+        with patch.object(documents, 'download', return_value=(None, 'network', None)):
             self.run_batch(end + timedelta(days=1))
         self.assertEqual(self.one('SELECT status FROM disclosure.documents'), 'retry')
         self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 0)
@@ -131,7 +133,7 @@ class DartOutboxTests(DartCase):
         _, path, data = self.filing('dart_correction')
         end = self.now.date()
         with (
-            patch.object(documents, 'download', return_value=(data, None)),
+            patch.object(documents, 'download', return_value=(data, None, self.now)),
             patch.object(documents, 'capture', side_effect=RuntimeError('interrupted')),
         ):
             with self.assertRaisesRegex(RuntimeError, 'interrupted'):
@@ -145,7 +147,7 @@ class DartOutboxTests(DartCase):
     def test_manual_retry_is_not_promoted_by_daily_run(self):
         _, path, data = self.filing()
         end = daily.END + timedelta(days=1)
-        with patch.object(documents, 'download', return_value=(None, 'network')):
+        with patch.object(documents, 'download', return_value=(None, 'network', None)):
             self.run_batch(end, daily_run=False)
         path.parent.mkdir(parents=True)
         path.write_bytes(data)
