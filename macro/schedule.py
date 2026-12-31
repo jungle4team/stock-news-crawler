@@ -42,7 +42,7 @@ def deploy():
                     "install", "--disable-pip-version-check", "--only-binary=:all:",
                     *(f"{p}=={version(p)}" for p in packages)], check=True)
     for name in ("macro/__init__.py", "macro/http.py", "macro/incremental.py",
-                 "macro/sources.py", "macro/publication.py", "macro/releases.py",
+                 "macro/sources.py", "macro/rules.py", "macro/publication.py", "macro/releases.py",
                  "macro/release_events.csv", "news/__init__.py", "news/database.py"):
         target = APP / name
         target.parent.mkdir(exist_ok=True)

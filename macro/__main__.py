@@ -10,6 +10,7 @@ from news.database import database
 from . import sources as src
 from .http import fetcher
 from .releases import apply_releases
+from .rules import validate_point
 
 
 def ten_years_before(stop):
@@ -44,10 +45,7 @@ def validate(rows, stop):
     start = ten_years_before(stop)
     dates = {}
     for p in rows:
-        if p.value is not None and not p.value.is_finite():
-            raise ValueError(f"non-finite data: {p}")
-        if p.value is None and p.source not in {"BLS " + s for s in src.SERIES}:
-            raise ValueError(f"missing value: {p}")
+        validate_point(p)
         seen = dates.setdefault(p.code, set())
         if p.day in seen:
             raise ValueError(f"duplicate {p.code} {p.day}")
@@ -78,6 +76,7 @@ def store(db, rows):
                 (indicator_code,reference_date,frequency,unit,actual_value,upper_value,
                  effective_from,source,source_url,report_date,status) FROM STDIN""") as copy:
             for p in rows:
+                validate_point(p)
                 copy.write_row((p.code,p.day,p.frequency,p.unit,p.value,p.upper,p.effective,
                                 p.source,p.url,p.report,p.status))
         db.execute("""DELETE FROM stage_indicators s USING macro.economic_indicators old

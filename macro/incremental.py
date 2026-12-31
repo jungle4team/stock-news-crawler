@@ -9,6 +9,7 @@ from news.database import database
 from . import sources as src
 from .http import fetcher
 from .releases import read_events
+from .rules import validate_point, validate_release
 from .publication import chip_time, find_time
 
 KST = ZoneInfo("Asia/Seoul")
@@ -43,7 +44,7 @@ def monthly_statistics(fetch, code, first, last):
         payload = {"seriesid": [BLS_IDS[code]], "startyear": str(year),
                    "endyear": str(min(year + 9, last.year))}
         for p in src.bls(fetch(src.BLS, payload)):
-            if first <= p.day <= last and p.value is not None:
+            if first <= p.day <= last:
                 yield p
 
 
@@ -95,25 +96,29 @@ def new_points(fetch, code, after, today, times):
 
 
 def prepare(fetch, code, after, now, times):
+    if now.utcoffset() is None:
+        raise ValueError("Missing collection timezone")
+    now = now.astimezone(KST)
     points = sorted(new_points(fetch, code, after, now.date(), times), key=lambda p: p.day)
     records = []
     seen = set()
     for p in points:
-        if (p.code != code or not after < p.day <= now.date() or p.day in seen
-                or p.value is None or not p.value.is_finite()
-                or (p.upper is not None and not p.upper.is_finite())):
-            raise ValueError(f"Invalid incremental observation: {p}")
+        validate_point(p)
+        if p.code != code or not after < p.day <= now.date() or p.day in seen:
+            raise ValueError(f"Invalid incremental observation: {code} {p.day}")
         seen.add(p.day)
         key = (code, p.effective or p.day)
-        if key not in times and (code in RATES or code in BLS_IDS):
+        if p.value is not None and key not in times and (code in RATES or code in BLS_IDS):
             try:
                 times[key] = find_time(fetch, p)
             except Exception as exc:
                 LOG.warning("%s %s release metadata unavailable: %s", *key, exc)
                 times[key] = None
-        stamp = times.get(key)
-        if stamp and stamp > now:
-            break
+        stamp = times.get(key) if p.value is not None else None
+        if stamp is not None:
+            validate_release(*key, stamp)
+            if stamp > now:
+                break
         records.append((p.code, p.day, p.frequency, p.unit, p.value, p.upper, p.effective,
                         p.source, p.url, p.report, p.status, stamp))
     return records

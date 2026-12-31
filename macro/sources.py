@@ -143,6 +143,8 @@ def bls(raw):
         for item in series["data"]:
             if item["period"] == "M13":  # Annual average, not December.
                 continue
+            if not re.fullmatch(r"M(0[1-9]|1[0-2])", item["period"]):
+                raise ValueError(f"{code}: invalid BLS month")
             day = date(int(item["year"]), int(item["period"][1:]), 1)
             value = None if item["value"] == "-" else Decimal(item["value"])
             yield Point(code, day, value, unit, "BLS " + sid, BLS + sid, frequency="M")

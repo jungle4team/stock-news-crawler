@@ -3,18 +3,18 @@ import csv
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
 
 from news.database import database
+from .rules import validate_release
 
 
 CATALOG = Path(__file__).with_name("release_events.csv")
 SOURCES = {
-    "KR_BASE_RATE": ("bok_rss_pubdate", "www.bok.or.kr", "Asia/Seoul"),
-    "US_POLICY_RATE": ("fomc_statement", "www.federalreserve.gov", "America/New_York"),
-    "US_CPI": ("bls_embargo", "www.bls.gov", "America/New_York"),
-    "US_UNEMPLOYMENT": ("bls_embargo", "www.bls.gov", "America/New_York"),
-    "KR_CHIP_EXPORTS": ("motir_embargo", "www.motir.go.kr", "Asia/Seoul"),
+    "KR_BASE_RATE": ("bok_rss_pubdate", "www.bok.or.kr"),
+    "US_POLICY_RATE": ("fomc_statement", "www.federalreserve.gov"),
+    "US_CPI": ("bls_embargo", "www.bls.gov"),
+    "US_UNEMPLOYMENT": ("bls_embargo", "www.bls.gov"),
+    "KR_CHIP_EXPORTS": ("motir_embargo", "www.motir.go.kr"),
 }
 
 
@@ -26,21 +26,15 @@ def read_events(path=CATALOG):
             code = row["indicator_code"]
             key = date.fromisoformat(row["event_key"])
             stamp = datetime.fromisoformat(row["released_at"])
-            basis, host, timezone = SOURCES[code]
+            basis, host = SOURCES[code]
             url = urlsplit(row["evidence_url"])
             if (row["basis"] != basis or url.scheme != "https"
                     or url.hostname != host or not url.path.strip("/")):
                 raise ValueError(f"Unexpected evidence for {code} {key}")
-            if stamp.tzinfo is None or stamp.utcoffset() != stamp.astimezone(ZoneInfo(timezone)).utcoffset():
-                raise ValueError(f"Invalid local UTC offset for {code} {key}")
+            validate_release(code, key, stamp, local_offset=True)
             if (code, key) in seen:
                 raise ValueError(f"Duplicate release for {code} {key}")
             seen.add((code, key))
-            if code in ("KR_BASE_RATE", "US_POLICY_RATE"):
-                if not 0 <= (key - stamp.date()).days <= 1:
-                    raise ValueError(f"Check effective date for {code} {key}")
-            elif key.day != 1 or stamp.date().replace(day=1) <= key:
-                raise ValueError(f"Check reference month for {code} {key}")
             yield code, key, stamp
 
 

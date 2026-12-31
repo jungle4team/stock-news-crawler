@@ -42,7 +42,10 @@ def bok_time(fetch, point):
         root = etree.fromstring(fetch(BOK_RSS + keyword),
                                 etree.XMLParser(resolve_entities=False, no_network=True))
         for item in root.findall(".//item"):
-            stamp = parsedate_to_datetime(item.findtext("pubDate")).astimezone(KST)
+            stamp = parsedate_to_datetime(item.findtext("pubDate"))
+            if stamp.utcoffset() is None:
+                continue
+            stamp = stamp.astimezone(KST)
             if (point.effective - stamp.date()).days not in (0, 1):
                 continue
             text = html.unescape(item.findtext("description") or "")
@@ -82,6 +85,6 @@ def find_time(fetch, point):
         return None
     stamp = datetime.strptime(f"{embargo[4]} {embargo[1]} {embargo[2]}m",
                               "%B %d, %Y %I:%M %p").replace(tzinfo=EASTERN)
-    if stamp.date() > point.day and embargo[3] in ("ET", stamp.tzname()):
+    if month_shift(stamp.date(), 0) > point.day and embargo[3].upper() in ("ET", stamp.tzname()):
         return stamp
     return None
