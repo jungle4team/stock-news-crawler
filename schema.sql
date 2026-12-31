@@ -167,6 +167,8 @@ CREATE TABLE IF NOT EXISTS pipeline.outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON pipeline.outbox(created_at,event_id)
     WHERE published_at IS NULL;
+CREATE INDEX IF NOT EXISTS outbox_pending_by_mode
+    ON pipeline.outbox(processing_mode,created_at,event_id) WHERE published_at IS NULL;
 
 CREATE OR REPLACE FUNCTION pipeline.utc(t timestamptz) RETURNS text
 LANGUAGE sql STABLE STRICT AS $$
