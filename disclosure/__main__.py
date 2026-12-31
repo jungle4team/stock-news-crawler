@@ -122,16 +122,19 @@ def save_filings(db, day, rows, *, realtime=False):
 def save_day(db, day, rows):
     with db.transaction():
         save_filings(db, day, rows)
-        count = db.execute("""
-            SELECT count(*) FROM disclosure.filings WHERE source='DART' AND receipt_date=%s
-        """, (day,)).fetchone()[0]
-        if count != len(rows):
-            raise RuntimeError(f"{day} DB 건수 불일치 {count}/{len(rows)}")
+        # Keep receipts seen only intraday, but never let them mask a missing ID.
+        count, matched = db.execute("""
+            SELECT count(*), count(*) FILTER (WHERE filing_id=ANY(%s::text[]))
+            FROM disclosure.filings WHERE source='DART' AND receipt_date=%s
+        """, ([row['rcept_no'] for row in rows], day)).fetchone()
+        if matched != len(rows):
+            raise RuntimeError(f"{day} DB 건수 불일치 {matched}/{len(rows)}")
         db.execute("""
             INSERT INTO disclosure.crawl_progress (source, receipt_date, total_count)
             VALUES ('DART', %s, %s) ON CONFLICT (source, receipt_date)
             DO UPDATE SET total_count=excluded.total_count, completed_at=now()
         """, (day, count))
+    return count
 
 
 def main():
@@ -160,8 +163,7 @@ def main():
             if day in done and not args.refresh:
                 continue
             rows = collect_day(session, key, day)
-            save_day(db, day, rows)
-            done[day] = len(rows)
+            done[day] = save_day(db, day, rows)
             print(day, len(rows), flush=True)
         print(f"{start} ~ {end - timedelta(days=1)} | {len(done)}일 {sum(done.values()):,}건")
 
