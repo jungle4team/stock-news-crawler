@@ -213,17 +213,33 @@ ARTICLE_PATHS = {
 }
 
 
+WOWTV_NOTICE = (
+    "한국경제신문의 투자 전문 유료 플랫폼 '한경 프리미엄9'에 실린 기사입니다. "
+    "한경 프리미엄9(www.hankyung.com/premium9)을 구독하시면 더 많은 주식 투자 기사를 찾아볼 수 있습니다."
+)
+
+
+def _is_premium9_link(link):
+    try:
+        url = urlsplit(link.get("href"))
+    except ValueError:
+        return False
+    return (url.scheme in ("", "http", "https") and url.hostname == "www.hankyung.com"
+            and url.path in ("/premium9", "/premium9/"))
+
+
 def _remove_wowtv_subscriptions(node):
+    # Only the standalone lead notice is safe to remove as a whole.
+    for lead in node.xpath('./*[1][self::div]'):
+        links = lead.xpath('.//a')
+        if (links and all(link.get("href") and _is_premium9_link(link) for link in links)
+                and all(item.tag in {"a", "strong", "span"} for item in lead.iterdescendants())
+                and " ".join(lead.text_content().split()) == WOWTV_NOTICE):
+            drop_excluded(lead)
+
     # A subscription link can share its parent with article paragraphs and tables.
     for link in node.xpath('.//a[@href]'):
-        if "".join(link.text_content().split()) not in {"구독", "구독하기"}:
-            continue
-        try:
-            url = urlsplit(link.get("href"))
-        except ValueError:
-            continue
-        if (url.scheme in ("", "http", "https") and url.hostname == "www.hankyung.com"
-                and url.path in ("/premium9", "/premium9/")):
+        if "".join(link.text_content().split()) in {"구독", "구독하기"} and _is_premium9_link(link):
             # Keep the link's tail and a boundary between adjacent numbers.
             link.tail = " " + (link.tail or "")
             link.drop_tree()

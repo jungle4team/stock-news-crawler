@@ -10,6 +10,12 @@ HEAD = '<title>기업의 분기 실적 발표</title>'
 TITLE = "기업의 분기 실적 발표"
 BODY = "회사는 분기 매출 1,000억 원과 영업이익 감소율 3.5%를 공시했다. " * 10
 RAIL = '<div class="maj_list_wrap"><dd>' + "다른 회사의 인기 기사 " * 90 + '</dd></div>'
+WOWTV_NOTICE = (
+    '<div>한국경제신문의 투자 전문 유료 플랫폼 '
+    '<a href="http://www.hankyung.com/premium9"><strong>\'<span>한경 프리미엄9</span>\'</strong></a>'
+    '에 실린 기사입니다. <a href="http://www.hankyung.com/premium9"><span><strong>한경 프리미엄9</strong></span></a>'
+    '(www.hankyung.com/premium9)을 구독하시면 더 많은 주식 투자 기사를 찾아볼 수 있습니다.</div>'
+)
 WRAPPERS = {
     "국민일보": '<div id="articleBody">{}</div>',
     "이투데이": '<div class="extra articleView">{}</div>',
@@ -58,6 +64,57 @@ class ScopedBodyTests(unittest.TestCase):
                     expected = '실제 본문\n' + BODY.strip() if visible else None
                     self.assertEqual(read_article(page, name, TITLE), expected)
                     self.assertEqual(verified_text(page, BODY[:50], name), expected)
+
+    def test_wowtv_standalone_notice_cannot_supply_length_or_preview(self):
+        name = '한국경제TV'
+        preview = '한경 프리미엄9(www.hankyung.com/premium9)을 구독하시면 더 많은 주식 투자 기사를 찾아볼 수 있습니다.'
+        for body, expected in ((BODY, BODY.strip()), (BODY[:105], None)):
+            page = (HEAD + WRAPPERS[name].format(WOWTV_NOTICE + '<br>' + body)).encode()
+            with self.subTest(size=len(body), path='direct'):
+                self.assertEqual(read_page(page, name, TITLE), (TITLE, expected))
+            with self.subTest(size=len(body), path='repair'):
+                self.assertEqual(verified_text(page, BODY[:50], name), expected)
+            with self.subTest(size=len(body), path='notice'):
+                self.assertIsNone(verified_text(page, preview, name))
+
+    def test_wowtv_notice_with_linked_address(self):
+        name = '한국경제TV'
+        notice = (
+            '<div>한국경제신문의 투자 전문 유료 플랫폼<strong> '
+            '<a href="http://www.hankyung.com/premium9"><span>\'한경 프리미엄9\'</span></a></strong>'
+            '에 실린 기사입니다. <strong><a href="https://www.hankyung.com/premium9">'
+            '<span>한경 프리미엄9</span></a></strong>'
+            '<a href="http://www.hankyung.com/premium9">(www.hankyung.com/premium9)</a>'
+            '을 구독하시면 더 많은 주식 투자 기사를 찾아볼 수 있습니다.</div>'
+        )
+        for body, expected in ((BODY, BODY.strip()), (BODY[:105], None)):
+            page = (HEAD + WRAPPERS[name].format(notice + '<br>' + body)).encode()
+            with self.subTest(size=len(body), path='direct'):
+                self.assertEqual(read_page(page, name, TITLE), (TITLE, expected))
+            with self.subTest(size=len(body), path='repair'):
+                self.assertEqual(verified_text(page, BODY[:50], name), expected)
+
+        mixed = notice.replace('https://www.hankyung.com', 'https://other.invalid')
+        page = (HEAD + WRAPPERS[name].format(mixed + '<br>' + BODY)).encode()
+        _, text = read_page(page, name, TITLE)
+        self.assertIn('한경 프리미엄9', text)
+        self.assertEqual(verified_text(page, BODY[:50], name), text)
+
+    def test_wowtv_keeps_premium9_citations_and_mixed_notice(self):
+        name = '한국경제TV'
+        citation = '연구팀은 <a href="http://www.hankyung.com/premium9">한경 프리미엄9</a> 조사 결과를 인용했다.'
+        for markup, kept in (
+            ('한경 프리미엄9의 이용자가 늘었다.', '한경 프리미엄9의 이용자가 늘었다.'),
+            (citation, '연구팀은 한경 프리미엄9 조사 결과를 인용했다.'),
+            (WOWTV_NOTICE.removesuffix('</div>') + '첫 매출은 120억원이다.</div>', '첫 매출은 120억원이다.'),
+            (WOWTV_NOTICE.removesuffix('</div>') + '<p>첫 매출은 120억원이다.</p>'
+             '<table><tr><th>이익</th><td>30억원</td></tr></table></div>', '첫 매출은 120억원이다.\n이익 30억원'),
+        ):
+            with self.subTest(kept=kept):
+                page = (HEAD + WRAPPERS[name].format(markup + '<br>' + BODY)).encode()
+                _, text = read_page(page, name, TITLE)
+                self.assertIn(kept + '\n' + BODY.strip(), text)
+                self.assertEqual(verified_text(page, BODY[:50], name), text)
 
     def test_wowtv_subscription_does_not_remove_mixed_text_or_table(self):
         link = '<a href="https://www.hankyung.com/premium9?src=news"><strong>구독하기</strong></a>'
