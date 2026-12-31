@@ -46,8 +46,10 @@ WITH candidates AS (
                       WHERE s.source=a.source AND s.document_id=a.id::text)
     UNION ALL
     SELECT 'DART',d.filing_id,1,'DISCLOSURE',d.collection_mode,d.input,
-           d.published_at_source,d.published_at_precision
+           CASE WHEN f.published_at IS NOT NULL THEN f.published_at_source END,
+           CASE WHEN f.published_at IS NOT NULL THEN f.published_at_precision END
     FROM disclosure.archive_candidates d
+    JOIN disclosure.filings f ON f.source='DART' AND f.filing_id=d.filing_id
     WHERE NOT EXISTS (SELECT FROM pipeline.snapshots s
                       WHERE s.source='DART' AND s.document_id=d.filing_id)
 )
