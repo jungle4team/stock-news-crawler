@@ -3,11 +3,12 @@ name: Crawler CD
 on:
   workflow_dispatch:
     inputs:
-      deploy:
-        description: "검증 후 운영 EC2의 크롤러 이미지까지 교체"
-        type: boolean
+      mode:
+        description: "verify 검증만 / publish ECR에만 등록 / deploy ECR 등록 후 EC2 교체"
+        type: choice
         required: true
-        default: false
+        default: verify
+        options: [verify, publish, deploy]
 
 permissions:
   contents: read
@@ -52,7 +53,7 @@ jobs:
           run-id: ${{ steps.ci.outputs.run }}
           name: ${{ steps.ci.outputs.artifact }}
           path: ${{ runner.temp }}/release
-      - name: Check archive and revision
+      - name: Verify bootstrap package and tested worker archive
         id: release
         run: |
           set -euo pipefail
@@ -61,9 +62,9 @@ jobs:
           echo "Verified revision $GITHUB_SHA • SHA-256 $digest" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
-    name: Update only the crawler on the prepared EC2
+    name: Publish the tested image and optionally update EC2
     needs: verify
-    if: inputs.deploy && github.ref == 'refs/heads/main'
+    if: (inputs.mode == 'publish' || inputs.mode == 'deploy') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     environment: crawler-production
@@ -73,7 +74,8 @@ jobs:
       id-token: write
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
-      CRAWLER_BUCKET: ${{ vars.CRAWLER_BUCKET }}
+      CRAWLER_ECR_REPOSITORY: ${{ vars.CRAWLER_ECR_REPOSITORY }}
+      MODE: ${{ inputs.mode }}
       CRAWLER_INSTANCE_ID: ${{ vars.CRAWLER_INSTANCE_ID }}
       DIGEST: ${{ needs.verify.outputs.digest }}
     steps:
@@ -85,7 +87,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$ENABLED" = true || { echo "Crawler deployment is disabled." >&2; exit 1; }
-          : "${ROLE:?}" "${AWS_REGION:?}" "${CRAWLER_BUCKET:?}" "${CRAWLER_INSTANCE_ID:?}" "${DIGEST:?}"
+          : "${ROLE:?}" "${AWS_REGION:?}" "${CRAWLER_ECR_REPOSITORY:?}" "${DIGEST:?}"
+          if [[ $MODE == deploy ]]; then : "${CRAWLER_INSTANCE_ID:?}"; fi
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,11 +106,11 @@ jobs:
           role-to-assume: ${{ vars.CRAWLER_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: crawler-${{ github.run_id }}
-      - name: Transfer and wait for EC2 verification
+      - name: Push to ECR and run the selected deployment mode
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
           unset GH_TOKEN
-          bash deploy/ci/send.sh "$RUNNER_TEMP/release/release.tar.gz" "$GITHUB_SHA" "$DIGEST"
+          bash deploy/ci/send.sh "$RUNNER_TEMP/release" "$GITHUB_SHA" "$DIGEST" "$MODE"

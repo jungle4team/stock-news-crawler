@@ -14,16 +14,17 @@ python3 deploy/ec2/release.py "$bundle" "$(git rev-parse HEAD)"
 ```
 
 - `rehearse.sh`는 임시 PG17에 구버전 스키마와 합성 데이터만 넣는다. 백업 손상 거부, 복원 전후 대조, 중복 설치·무단 실행 차단, 뉴스·공시 재저장과 롤백, 대시보드 API, 기존 Outbox·공시 한도 재복원을 검증한다. 종료 시 이 테스트가 만든 임시 자원만 정리한다.
-- `package.sh`는 **현재 HEAD의 애플리케이션 코드**와 현재 작업 트리의 지정된 배포 파일을 묶는다. `REVISION`은 앱 커밋이다. 같은 앱 커밋에서 배포 파일이 바뀌면 아카이브 체크섬도 달라질 수 있다. `release.tar.gz`와 `release.sha256`만 코드 전송에 사용한다. DB, 실제 ZIP, 로그, 설정 키, Git 이력은 포함하지 않는다.
-- 배포 기본값은 브라우저 복구 비활성, ZIP은 서버 디스크 보관이다. Kafka 브로커·AI 워커·공시 ZIP의 S3 전환은 별도 작업이다. 운영 업데이트에 쓰는 코드 전송 버킷은 공시 저장소와 독립적이다.
+- `package.sh`는 **현재 HEAD의 애플리케이션 코드**와 현재 작업 트리의 지정된 배포 파일을 묶는다. `REVISION`은 앱 커밋이다. 같은 앱 커밋에서 배포 파일이 바뀌면 아카이브 체크섬도 달라질 수 있다. 초기 설치에는 `release.tar.gz`와 `release.sha256`을 사용한다. 검증된 이미지 `worker.tar.gz`와 `worker.sha256`은 GitHub Actions가 ECR 등록에 사용한다. DB, 실제 ZIP, 로그, 설정 키, Git 이력은 포함하지 않는다.
+- 배포 기본값은 브라우저 복구 비활성, ZIP은 서버 디스크 보관이다. Kafka 브로커·AI 워커·공시 ZIP의 S3 전환은 별도 작업이다. 워커 이미지는 비공개 ECR에 보관한다.
 
 ## 2. 이관 전 서버 준비
 
-서울 리전의 대상 계정·비용·보존 정책과 관리 접속 방법을 확정한다. 이 절차는 Ubuntu 24.04, DMI가 `Amazon EC2`인 Nitro 호스트, 표준 rootful Docker Engine과 Compose 플러그인, systemd를 전제로 한다. 서버 명령은 root 셸에서 실행한다.
+서울 리전의 대상 계정·비용·보존 정책과 관리 접속 방법을 확정한다. 이 절차는 Ubuntu 24.04, GitHub CI 이미지와 아키텍처가 같은 x86_64 Nitro 호스트(DMI `Amazon EC2`), AWS CLI v2, 표준 rootful Docker Engine과 Compose 플러그인, systemd를 전제로 한다. 서버 명령은 root 셸에서 실행한다.
 
 - 관리 접속과 파일 전송은 팀에서 승인한 비공개 경로를 사용한다. DB 포트는 호스트에 게시하지 않는다. 대시보드는 EC2의 `127.0.0.1:8765`에 한정한다. 보안 그룹에 5432·8765 인바운드를 추가하지 않는다. 외부 수집 대상과 패키지 저장소로의 연결은 필요하다.
 - 암호화된 영구 디스크와 별도 백업 경로를 준비한다. `/opt/jay-collector/deploy/ec2/private/data`는 ZIP, Docker 데이터 루트의 `jay-collector_pgdata`는 DB다. 두 경로가 모두 영속화되는지, 재부팅 시 디스크가 Docker보다 먼저 마운트되는지 확인한다. 압축본·복원본·DB 인덱스·WAL·증가분을 감안한다. DART 실행에는 데이터 경로와 컨테이너 루트 모두 10 GiB 이상의 여유를 둔다.
-- `/root/jay-import`를 0700으로 만들고 검증된 코드 두 파일만 먼저 전송한다. 아래 단계에서 서버 조건과 이미지 빌드를 확인한 뒤 원본 중단 시간을 잡는다.
+- [GitHub 환경과 ECR 권한](../ci/README.md#운영-환경-준비)을 설정하고 Crawler CD의 `publish`를 실행한다. 결과에 표시된 `저장소URI@sha256:…` 전체를 서버 셸의 `ECR_IMAGE` 변수에 설정한다. 같은 main CI 산출물의 `release.tar.gz`와 `release.sha256`만 0700 디렉터리 `/root/jay-import`에 전송한다. `worker.tar.gz`는 직접 복사할 필요가 없다.
+- 아래 명령으로 초기 설치 패키지와 ECR 접근을 확인하고 원본 중단 시간을 잡는다. 이때는 수집을 시작하지 않는다.
 
 ```bash
 set -euo pipefail
@@ -36,7 +37,10 @@ cd /opt/jay-collector
 cat REVISION
 bash deploy/ec2/control.sh preflight
 docker pull postgres:17
-docker build -f deploy/ec2/Dockerfile -t jay-collector-worker:local .
+cd deploy/ec2
+: "${ECR_IMAGE:?set the exact image URI from the publish summary}"
+read -r bootstrap _ </root/jay-import/release.sha256
+python3 -B update.py --bootstrap "$ECR_IMAGE" "$bootstrap"
 ```
 
 ## 3. 이관 시점에만 원본 백업
@@ -60,12 +64,12 @@ PGHOST=localhost PGDATABASE=stock bash deploy/ec2/export.sh "$SOURCE_DATA" "$bac
 
 ```bash
 cd /opt/jay-collector/deploy/ec2
-bash prepare.sh /root/jay-import
+bash prepare.sh /root/jay-import "${ECR_IMAGE:?set the same published image URI}"
 bash control.sh install
 bash control.sh status
 ```
 
-1. 백업 체크섬 → ZIP 경로·길이·SHA-256·CRC·주 XML 검사 → PostgreSQL 초기화와 비관리자 역할 분리 → 단일 트랜잭션 복원.
+1. 백업과 초기 설치 파일의 체크섬 확인 → ECR 이미지의 커밋·설치 파일·호스트 설정 대조 → `private/ecr-repository`에 저장소 고정 → ZIP 경로·길이·SHA-256·CRC·주 XML 검사 → PostgreSQL 초기화와 비관리자 역할 분리 → 단일 트랜잭션 복원.
 2. 원본 대조 → `schema.sql` → `history.sql` → `disclosure/schema.sql` → `disclosure/documents.sql` → `macro/schema.sql` 순으로 한 트랜잭션 적용 → 동일 기준 재대조. 기존 뉴스와 공시를 자동으로 소급 발행하지 않는다.
 3. 기사·대기열·체크포인트·시퀀스·공시·지표·기존 Outbox 집계와 ZIP 목록 비교, 쓰기 경로와 읽기 전용 대시보드 조회 점검. 모든 행의 내용 전체를 대조하는 검사는 아니다. 등록되지 않은 정상 ZIP은 `extra`로 표시한다. 값이 있으면 원인을 확인한 뒤 가동한다.
 4. 성공한 경우에만 `private/verified`를 생성한다. `install`은 systemd 유닛 파일을 설치한다. 기존 설치·볼륨 또는 다른 내용의 유닛을 자동 덮어쓰지 않는다. 실패하면 로그와 부분 복원 상태부터 보존하고 새 대상에서 다시 검증한다.
@@ -112,8 +116,8 @@ db_id=$(docker compose ps -q db)
 test -n "$db_id" && JAY_SOURCE_CONTAINER="$db_id" bash export.sh private/data "/root/stock-$(date +%Y%m%d-%H%M%S)"
 ```
 
-코드·체크섬·백업 세트를 별도의 암호화된 저장소에 보관한다. 가동 목록과 비밀값 관리 경로도 따로 관리한다. 복구는 빈 서버에서 2~5단계를 반복한다. 정기 백업과 디스크·적체 경보의 주기와 담당자는 가동 전에 정한다.
+초기 설치 패키지와 체크섬, 해당 ECR 다이제스트, 운영 중인 다이제스트, 백업 세트를 별도의 암호화된 저장소에 보관한다. 복구에 필요한 이미지가 ECR 만료 정책으로 지워지지 않게 관리한다. 가동 목록과 비밀값 관리 경로도 따로 관리한다. 복구는 빈 서버에서 2~5단계를 반복한다. 정기 백업과 디스크·적체 경보의 주기와 담당자는 가동 전에 정한다.
 
 - AWS에서 새 데이터가 생기기 전에는 AWS 작업을 전부 중지한 후 원본을 재개할 수 있다.
 - 쓰기 시작 후에는 마지막 AWS 백업과 ZIP·시퀀스·Outbox 발행 여부·당일 공시 한도를 먼저 확인한다. 구버전 DB를 바로 켜면 새 데이터가 유실되거나 발행이 중복될 수 있다.
-- 앱 변경 시에는 새 릴리스를 따로 빌드하고 별도 대상에서 백업 복원을 검증한다. 기존 `private/`를 덮어쓰거나 운영 호스트에서 볼륨 삭제 옵션을 사용하지 않는다.
+- 앱 변경은 [Crawler CD의 `deploy`와 복구 절차](../ci/README.md#변경과-복구-범위)를 따른다. SQL·호스트 파일 변경은 별도 대상에서 백업 복원부터 검증한다. 기존 `private/`를 덮어쓰거나 운영 호스트에서 볼륨 삭제 옵션을 사용하지 않는다.

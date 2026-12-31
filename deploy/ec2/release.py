@@ -6,11 +6,14 @@ import sys
 import tarfile
 
 
-def verify(root, revision):
+def verify(root, revision, *, with_image=False):
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("invalid commit")
-    if {p.name for p in root.iterdir()} != {"release.tar.gz", "release.sha256"}:
-        raise ValueError("expected only the archive and its checksum")
+    expected = {"release.tar.gz", "release.sha256"}
+    if with_image:
+        expected.update({"worker.tar.gz", "worker.sha256"})
+    if {p.name for p in root.iterdir()} != expected:
+        raise ValueError("unexpected release file set")
     archive = root / "release.tar.gz"
     checksum = root / "release.sha256"
     if any(p.is_symlink() or not p.is_file() for p in (archive, checksum)):
@@ -32,8 +35,20 @@ def verify(root, revision):
                     "pipeline/archive.py", "crawler.py", "schema.sql"}
         if not required <= seen or tar.extractfile("REVISION").read() != f"{revision}\n".encode():
             raise ValueError("incomplete release or incorrect revision")
-    return digest
+    if not with_image:
+        return digest
+    image, check = root / "worker.tar.gz", root / "worker.sha256"
+    if any(p.is_symlink() or not p.is_file() for p in (image, check)):
+        raise ValueError("expected regular image files")
+    worker = hashlib.sha256()
+    with image.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            worker.update(chunk)
+    if check.read_bytes() != f"{worker.hexdigest()}  worker.tar.gz\n".encode():
+        raise ValueError("worker checksum mismatch")
+    # The approval job binds both artifacts to a single comparison value.
+    return hashlib.sha256(bytes.fromhex(digest) + worker.digest()).hexdigest()
 
 
 if __name__ == "__main__":
-    print(verify(Path(sys.argv[1]), sys.argv[2]))
+    print(verify(Path(sys.argv[1]), sys.argv[2], with_image=True))

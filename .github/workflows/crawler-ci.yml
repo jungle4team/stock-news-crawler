@@ -30,7 +30,7 @@ jobs:
         run: bash deploy/ci/test.sh
 
   rehearsal:
-    name: Restore and verify the package
+    name: Rehearse restores with the release image
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     needs: tests
@@ -39,7 +39,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Rehearse both restores and return only the tested files
+      - name: Build the worker once and verify both restores
         run: |
           bash deploy/ec2/rehearse.sh "$RUNNER_TEMP/release"
           python3 deploy/ec2/release.py "$RUNNER_TEMP/release" "$GITHUB_SHA"
@@ -51,6 +51,8 @@ jobs:
           path: |
             ${{ runner.temp }}/release/release.tar.gz
             ${{ runner.temp }}/release/release.sha256
+            ${{ runner.temp }}/release/worker.tar.gz
+            ${{ runner.temp }}/release/worker.sha256
           if-no-files-found: error
           retention-days: 14
           compression-level: 0

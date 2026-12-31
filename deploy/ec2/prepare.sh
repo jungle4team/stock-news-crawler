@@ -9,6 +9,7 @@ if [[ -e private || -L private ]]; then
   echo 'Existing installation. Refusing to overwrite private state.' >&2; exit 1
 fi
 if [[ $project == jay-collector ]]; then
+  [[ $# == 2 ]] || { echo 'Expected backup directory and ECR repository@sha256:digest' >&2; exit 2; }
   bash control.sh preflight
 elif [[ ! $project =~ ^jaycheck[0-9a-f]{16}$ ]]; then
   echo 'Unexpected Compose project.' >&2; exit 1
@@ -29,7 +30,16 @@ fi
     shasum -a 256 stock.dump expected.tsv dart.tsv dart.tar | cmp checksums -
   fi
 ) || { echo 'Backup checksum or file set mismatch.' >&2; exit 1; }
+if [[ $project == jay-collector ]]; then
+  # The operator has extracted the matching verified GitHub bootstrap archive.
+  (cd "$input" && sha256sum -c release.sha256)
+  bootstrap=$(sha256sum "$input/release.tar.gz")
+  python3 -B update.py --bootstrap "$2" "${bootstrap%% *}"
+fi
 mkdir -m 700 private
+if [[ $project == jay-collector ]]; then
+  printf '%s\n' "${2%@*}" >private/ecr-repository
+fi
 python3 archive.py unpack "$input/dart.tar" private/data
 python3 archive.py verify private/data "$input/dart.tsv"
 # SQLite needs to create WAL sidecars even with mode=ro after the last writer exits.
@@ -45,7 +55,6 @@ touch private/dart.key private/kafka.env
 # File-backed Compose secrets are bind mounts. Only root may traverse private/ on the host.
 chmod 0444 private/admin private/writer.dsn private/reader.dsn private/dart.key
 docker compose --profile manual config --quiet
-docker compose build check
 docker compose up --wait --wait-timeout 120 -d db
 docker compose exec -T db psql -X -q -U postgres -v ON_ERROR_STOP=1 <<SQL
 CREATE ROLE jay_crawler LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB PASSWORD '$writer';

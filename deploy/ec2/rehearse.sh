@@ -45,8 +45,8 @@ cleanup() {
     if [[ -f "$stack/private/kafka.env" ]]; then
       (cd "$stack" && docker compose --profile manual down --volumes --remove-orphans)
     fi
-    docker image rm "$COMPOSE_PROJECT_NAME-worker:local" >/dev/null 2>&1 || true
   fi
+  docker image rm "$COMPOSE_PROJECT_NAME-worker:local" >/dev/null 2>&1 || true
   cd "$here" || return 1
   python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1])' "$tmp"
 }
@@ -57,7 +57,7 @@ bash package.sh "$tmp/bundle"
 cd "$tmp/bundle"
 cat release.sha256
 verify_release "$tmp/bundle"
-# Exercise the same archive checks and extraction as the EC2 receiver.
+# Verify the bootstrap archive and compute its host compatibility label before adding test files.
 mkdir "$tmp/candidate"
 cp release.tar.gz release.sha256 "$tmp/candidate/"
 python3 -B - "$here" "$tmp" <<'PYTHON'
@@ -89,6 +89,18 @@ docker exec "$source_db" createdb -U postgres stock
 } | docker exec -i "$source_db" psql -qX -U postgres -d stock -v ON_ERROR_STOP=1
 cd "$tmp/target/deploy/ec2"
 export COMPOSE_FILE=compose.yaml:isolated.yaml
+worker="$COMPOSE_PROJECT_NAME-worker:local"
+revision=$(cat ../../REVISION)
+read -r bootstrap _ <"$tmp/bundle/release.sha256"
+host=$(python3 -B -c 'from pathlib import Path; import update; print(update.host_digest(Path.cwd().parents[1]))')
+docker build --provenance=false -t "$worker" -f Dockerfile \
+  --label "org.opencontainers.image.revision=$revision" \
+  --label "io.jay.host-sha256=$host" --label "io.jay.bootstrap-sha256=$bootstrap" ../..
+python3 -B - "$worker" "$revision" "$bootstrap" <<'PYTHON'
+from pathlib import Path
+import sys, update
+update.validate_image(sys.argv[1], sys.argv[2], Path.cwd().parents[1], sys.argv[3])
+PYTHON
 printf 'networks:\n  egress: {internal: true}\n  dashboard: {internal: true}\n' >isolated.yaml
 JAY_SOURCE_CONTAINER="$source_db" bash export.sh "$tmp/legacy/data" "$tmp/backup"
 cp "$tmp/backup/checksums" "$tmp/good"
@@ -154,4 +166,14 @@ if [[ -n $release_dir ]]; then
   mkdir -m 700 "$release_dir"
   cp "$tmp/bundle/release.tar.gz" "$tmp/bundle/release.sha256" "$release_dir/"
   verify_release "$release_dir"
+  docker image save "$worker" | gzip -1 >"$release_dir/worker.tar.gz"
+  (
+    cd "$release_dir"
+    if command -v sha256sum >/dev/null; then
+      sha256sum worker.tar.gz >worker.sha256
+    else
+      shasum -a 256 worker.tar.gz >worker.sha256
+    fi
+  )
+  python3 -B release.py "$release_dir" "$revision"
 fi

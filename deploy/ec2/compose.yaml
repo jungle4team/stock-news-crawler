@@ -51,9 +51,6 @@ services:
 
   check:
     <<: *worker
-    build:
-      context: ../..
-      dockerfile: deploy/ec2/Dockerfile
     networks: [store]
     command: [check]
   news:

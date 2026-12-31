@@ -1,11 +1,12 @@
 from pathlib import Path
 import hashlib
 import io
+import json
 import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import call, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ec2"))
 import update
@@ -70,6 +71,97 @@ class ReleaseTests(unittest.TestCase):
         (self.host / "schema.sql").write_text("previous")
         with self.assertRaisesRegex(ValueError, "maintenance"):
             update.unpack(self.root, SHA, digest, self.host)
+
+
+    def test_validate_release_and_host_before_switch(self):
+        digest = self.bundle()
+        labels = {update.LABEL: SHA, update.HOST_LABEL: update.host_digest(self.host),
+                  update.BOOT_LABEL: digest}
+        with patch.object(update, "run", return_value=json.dumps(labels)):
+            update.validate_image("candidate", SHA, self.host, digest)
+            with self.assertRaisesRegex(ValueError, "revision"):
+                update.validate_image("candidate", "b" * 40, self.host)
+            with self.assertRaisesRegex(ValueError, "initial archive"):
+                update.validate_image("candidate", SHA, self.host, "0" * 64)
+            (self.host / "deploy/ec2/compose.yaml").write_text("local override")
+            with self.assertRaisesRegex(ValueError, "maintenance"):
+                update.validate_image("candidate", SHA, self.host)
+
+
+class PullTests(unittest.TestCase):
+    repo = "123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/team/crawler"
+    digest = "sha256:" + "f" * 64
+
+    def test_reject_untrusted_ref_before_login(self):
+        with patch.object(update.subprocess, "run") as command:
+            for args in [(self.repo + ":tag", SHA, self.digest), ("other/repo", SHA, self.digest),
+                         (self.repo, SHA, "latest"), (self.repo, SHA, self.digest + " extra"),
+                         (self.repo, "bad", self.digest)]:
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    update.pull(*args)
+            command.assert_not_called()
+
+    def test_pull_by_digest_then_validate(self):
+        with patch.object(update.subprocess, "run") as command, patch.object(update, "run") as docker, \
+                patch.object(update, "validate_image") as validate:
+            command.return_value.stdout = b"fixture-only"
+            ref = update.pull(self.repo, SHA, self.digest)
+            self.assertEqual(ref, f"{self.repo}@{self.digest}")
+            token, login = command.call_args_list
+            self.assertEqual(token.args[0], ["aws", "ecr", "get-login-password", "--region", "ap-northeast-2"])
+            client = login.args[0][:3]
+            self.assertEqual(client[:2], ["docker", "--config"])
+            self.assertEqual(login.args[0][3:], ["login", "--username", "AWS", "--password-stdin",
+                                                 self.repo.split("/")[0]])
+            self.assertEqual(login.kwargs["input"], b"fixture-only")
+            self.assertFalse(Path(client[2]).exists())
+            docker.assert_called_once_with(*client, "image", "pull", ref)
+            validate.assert_called_once_with(ref, SHA, update.HERE.parents[1], None)
+
+
+class InstallationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.host = Path(temp.name)
+        self.here = self.host / "deploy/ec2"
+        self.here.mkdir(parents=True)
+        self.private = self.here / "private"
+        (self.host / "REVISION").write_text(SHA + "\n")
+        for name, kwargs in (("HERE", {"new": self.here}), ("Path", {"return_value": self.here}),
+                             ("run", {}), ("pull", {"return_value": "candidate"}), ("switch", {}),
+                             ("open", {"new": mock_open(), "create": True})):
+            change = patch.object(update, name, **kwargs)
+            setattr(self, name, change.start())
+            self.addCleanup(change.stop)
+        for obj, attr in [(update.os, "umask"), (update.os, "geteuid"), (update.fcntl, "flock")]:
+            change = patch.object(obj, attr, return_value=0)
+            change.start()
+            self.addCleanup(change.stop)
+
+    def test_bootstrap_once_only(self):
+        args = ["--bootstrap", f"{PullTests.repo}@{PullTests.digest}", "e" * 64]
+        update.main(args)
+        self.pull.assert_called_once_with(PullTests.repo, SHA, PullTests.digest, "e" * 64)
+        self.run.assert_called_with("docker", "image", "tag", "candidate", update.LIVE)
+        self.private.mkdir()
+        with self.assertRaisesRegex(SystemExit, "existing installation"):
+            update.main(args)
+        self.pull.assert_called_once()
+        self.switch.assert_not_called()
+
+    def test_deploy_requires_verified_restore_and_uses_local_repository(self):
+        self.private.mkdir()
+        (self.private / "verified").write_text("invalid")
+        args = ["b" * 40, PullTests.digest]
+        with self.assertRaisesRegex(SystemExit, "restore"):
+            update.main(args)
+        self.pull.assert_not_called()
+        (self.private / "verified").write_text(SHA + "\n")
+        (self.private / "ecr-repository").write_text(PullTests.repo + "\n")
+        update.main(args)
+        self.pull.assert_called_once_with(PullTests.repo, *args)
+        self.switch.assert_called_once_with("candidate")
 
 
 class SwitchTests(unittest.TestCase):
