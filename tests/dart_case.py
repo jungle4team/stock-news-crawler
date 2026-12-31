@@ -1,3 +1,4 @@
+import os
 from unittest.mock import patch
 
 from disclosure import documents
@@ -7,6 +8,7 @@ from tests.pipeline_case import CONTRACT, ROOT, PipelineCase
 class DartCase(PipelineCase):
     def setUp(self):
         super().setUp()
+        self.enterContext(patch.dict(os.environ, DART_ARCHIVE_STORAGE='local'))
         for file in ['disclosure/schema.sql', 'disclosure/documents.sql']:
             self.db.execute((ROOT / file).read_text())
         self.enterContext(patch.object(documents, 'ROOT', self.root))

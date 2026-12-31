@@ -13,7 +13,8 @@ from psycopg.types.json import Jsonb
 from disclosure.__main__ import HERE, api_key, year_before
 from news.database import database
 from disclosure.budget import Exhausted, Metered
-from pipeline.archive import INVALID, install, validate, verify
+from pipeline.archive import INVALID, validate, verify
+from pipeline.storage import read_optional, storage_for
 
 ROOT = HERE.parent
 URL = 'https://opendart.fss.or.kr/api/document.xml'
@@ -31,8 +32,9 @@ class StopDownload(Exception):
 
 def download(session, key, number, path):
     """Return bytes, error and time of verification for a new network response."""
-    if path.exists():
-        data = path.read_bytes()
+    relative = path.relative_to(ROOT / 'data' / 'dart').as_posix()
+    data = read_optional(storage_for(ROOT), relative)
+    if data is not None:
         try:
             validate(data, number)
             return data, None, None  # Interrupted write. Original acquisition time unknown.
@@ -102,32 +104,30 @@ def _store_archive(db, number, path, digest, data, *, recovering):
         FROM disclosure.archive_candidates WHERE filing_id=%s""", (number,)).fetchone()
     if legacy:
         paths.insert(0, legacy)
+    store = storage_for(ROOT)
     base = ROOT / 'data' / 'dart'
-    hashed = path.with_suffix(f'.{digest}.zip')
     relative = path.relative_to(base).as_posix()
+    hashed = path.with_suffix(f'.{digest}.zip').relative_to(base).as_posix()
     known = next((name for name, sha in paths if sha == digest), None)
     if known:
-        target = base / known
-        if target not in (path, hashed) or any(name == known and sha != digest for name, sha in paths):
+        target = known
+        if target not in (relative, hashed) or any(name == known and sha != digest for name, sha in paths):
             raise ValueError('inconsistent archive history')
-    elif any(name == relative for name, _ in paths) or hashed.exists():
+    elif any(name == relative for name, _ in paths) or read_optional(store, hashed) is not None:
         target = hashed
     else:
-        target = path
-    if not target.resolve().is_relative_to(base.resolve()) or target.is_symlink():
-        raise ValueError('invalid destination')
+        target = relative
     try:
-        install(target, data)
+        store.put(target, data)
     except FileExistsError:
-        # A foreign/damaged file has no right to displace a committed reference.
         if known or target == hashed:
             raise
         target = hashed
-        install(target, data)
+        store.put(target, data)
     if recovering and known:
         # A replay of an older committed digest must not revert the latest version.
         return None
-    return target
+    return base / target
 
 
 def save(db, number, path, data, error, collected_at=_FRESH_BYTES, *, mode='BACKFILL', recovering=False):
@@ -239,11 +239,9 @@ def run(db, session, end, limit, key, *, start=None, prioritize_from=None, live_
     for i, (number, day, previous_error) in enumerate(pending, 1):
         if not re.fullmatch('[0-9]{14}', number):
             raise StopDownload('invalid filing ID')
-        if shutil.disk_usage(ROOT).free < 10 * 1024**3:
+        if storage_for(ROOT).local and shutil.disk_usage(ROOT).free < 10 * 1024**3:
             raise StopDownload('less than 10 GiB available')
         path = ROOT / 'data' / 'dart' / day.isoformat() / (number + '.zip')
-        if not path.resolve().is_relative_to((ROOT / 'data' / 'dart').resolve()):
-            raise StopDownload('invalid archive destination')
         # Separate live and bulk loops. Only this receipt is locked during HTTP.
         lock = (int(number),)
         if not db.execute('SELECT pg_try_advisory_lock(%s::bigint)', lock).fetchone()[0]:
@@ -284,12 +282,10 @@ def recover(db, number, digest, mode):
         base = ROOT / 'data' / 'dart'
         path = base / day.isoformat() / (number + '.zip')
         for candidate in (path, path.with_suffix('.' + digest + '.zip')):
-            if candidate.is_symlink() or not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
-                continue
-            data = candidate.read_bytes()
-            if hashlib.sha256(data).hexdigest() == digest:
+            data = read_optional(storage_for(ROOT), candidate.relative_to(base).as_posix())
+            if data is not None and hashlib.sha256(data).hexdigest() == digest:
                 return save(db, number, path, data, None, collected_at=None, mode=mode, recovering=True)
-        raise ValueError('no matching local archive')
+        raise ValueError('no matching archive')
 
 
 def main():

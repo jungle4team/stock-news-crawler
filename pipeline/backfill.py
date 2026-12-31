@@ -11,6 +11,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from pipeline.archive import INVALID, verify
+from pipeline.storage import storage_for
 
 ROOT = Path(__file__).resolve().parents[1]
 COLUMNS = ['source', 'document_id', 'document_version']
@@ -87,12 +88,13 @@ def _candidate_cursor(reader, completed):
 def reconcile(reader, writer, completed, root=ROOT):
     if completed is None:
         raise ValueError('AI worker completion export required')
+    store = storage_for(root)
     registered = invalid = 0
     with _candidate_cursor(reader, completed) as rows:
         for src, doc, version, kind, mode, body, origin, precision, done in rows:
             if kind == 'DISCLOSURE':
                 try:
-                    verify(root, doc, body)
+                    verify(root, doc, body, store)
                 except INVALID + (OSError,):
                     invalid += 1
                     continue

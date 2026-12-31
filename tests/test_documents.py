@@ -1,4 +1,5 @@
 import io
+import os
 import tempfile
 import unittest
 import zipfile
@@ -20,16 +21,19 @@ class DocumentsTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.path = Path(temp.name) / '123.zip'
+        self.enterContext(patch.dict(os.environ, DART_ARCHIVE_STORAGE='local'))
+        self.enterContext(patch('disclosure.documents.ROOT', Path(temp.name)))
+        self.path = Path(temp.name) / 'data/dart/2026-12-29/20261229000123.zip'
+        self.path.parent.mkdir(parents=True)
         self.session = MagicMock()
         self.response = self.session.get.return_value.__enter__.return_value
         self.response.status_code = 200
 
     def fetch(self):
-        return download(self.session, 'test', '123', self.path)
+        return download(self.session, 'test', '20261229000123', self.path)
 
     def test_reuse_after_interruption(self, sleep):
-        self.response.content = archive('123')
+        self.response.content = archive('20261229000123')
         data, error, acquired = self.fetch()
         self.assertEqual((data, error), (self.response.content, None))
         self.assertIsNotNone(acquired.tzinfo)
@@ -39,7 +43,7 @@ class DocumentsTests(unittest.TestCase):
         self.session.get.assert_called_once()
 
     def test_wrong_id_or_truncated(self, sleep):
-        for data in (archive('456'), archive('123')[:-10]):
+        for data in (archive('456'), archive('20261229000123')[:-10]):
             self.response.content = data
             self.assertEqual(self.fetch(), (None, 'bad_zip', None))
             self.assertFalse(self.path.exists())

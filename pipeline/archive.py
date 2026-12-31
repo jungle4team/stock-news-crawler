@@ -2,12 +2,11 @@
 
 import hashlib
 import io
-import os
 import re
-import tempfile
 import zipfile
 import zlib
-from pathlib import Path
+
+from pipeline.storage import storage_for
 
 INVALID = (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, ValueError)
 
@@ -21,33 +20,10 @@ def validate(data, number):
             raise zipfile.BadZipFile('invalid CRC')
 
 
-def install(path, data):
-    """Link a complete temporary file without replacing any earlier version."""
-    if path.exists():
-        if path.is_symlink() or path.read_bytes() != data:
-            raise FileExistsError
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Hard links share permissions, so let the umask apply when creating the file.
-    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
-        temp = Path(directory) / 'archive'
-        with temp.open('xb') as file:
-            file.write(data)
-            file.flush()
-            os.fsync(file.fileno())
-        try:
-            os.link(temp, path)
-        except FileExistsError:
-            if path.is_symlink() or path.read_bytes() != data:
-                raise
-
-
-def verify(root, number, body):
+def verify(root, number, body, store=None):
     archive = body['archive']
     relative = archive['relative_path']
     digest = archive['sha256']
-    base = root / 'data' / 'dart'
-    path = base / relative
     if (
         not re.fullmatch('[0-9]{14}', number)
         or not re.fullmatch('[0-9]{4}-[0-9]{2}-[0-9]{2}', body['receipt_date'])
@@ -57,10 +33,10 @@ def verify(root, number, body):
             f'{body["receipt_date"]}/{number}.zip',
             f'{body["receipt_date"]}/{number}.{digest}.zip',
         )
-        or not path.resolve().is_relative_to(base.resolve())
     ):
         raise ValueError('invalid archive path')
-    data = path.read_bytes()
+    data = (store or storage_for(root)).read(relative)
     if len(data) != archive['size_bytes'] or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError('archive mismatch')
     validate(data, number)
+    return data
