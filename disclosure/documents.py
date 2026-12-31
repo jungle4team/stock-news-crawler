@@ -68,8 +68,6 @@ def download(session, key, number, path):
             error = 'bad_zip'
             continue
         collected_at = datetime.now(KST)
-        if not path.exists():
-            install(path, data)
         return data, None, collected_at
     return None, error, None
 
@@ -89,7 +87,46 @@ def capture(db, number, route, collected_at=None):
                (number, mode, Jsonb(body), route, collected_at, source, precision))
 
 
-def save(db, number, path, data, error, collected_at=_FRESH_BYTES, *, mode='BACKFILL'):
+def _store_archive(db, number, path, digest, data, *, recovering):
+    """The caller holds the filing lock. A missing file does not free its name."""
+    paths = db.execute("""
+        SELECT input #>> '{archive,relative_path}', input #>> '{archive,sha256}'
+        FROM pipeline.snapshots WHERE source='DART' AND document_id=%s
+        ORDER BY document_version DESC
+    """, (number,)).fetchall()
+    legacy = db.execute("""SELECT input #>> '{archive,relative_path}', input #>> '{archive,sha256}'
+        FROM disclosure.archive_candidates WHERE filing_id=%s""", (number,)).fetchone()
+    if legacy:
+        paths.insert(0, legacy)
+    base = ROOT / 'data' / 'dart'
+    hashed = path.with_suffix(f'.{digest}.zip')
+    relative = path.relative_to(base).as_posix()
+    known = next((name for name, sha in paths if sha == digest), None)
+    if known:
+        target = base / known
+        if target not in (path, hashed) or any(name == known and sha != digest for name, sha in paths):
+            raise ValueError('inconsistent archive history')
+    elif any(name == relative for name, _ in paths) or hashed.exists():
+        target = hashed
+    else:
+        target = path
+    if not target.resolve().is_relative_to(base.resolve()) or target.is_symlink():
+        raise ValueError('invalid destination')
+    try:
+        install(target, data)
+    except FileExistsError:
+        # A foreign/damaged file has no right to displace a committed reference.
+        if known or target == hashed:
+            raise
+        target = hashed
+        install(target, data)
+    if recovering and known:
+        # A replay of an older committed digest must not revert the latest version.
+        return None
+    return target
+
+
+def save(db, number, path, data, error, collected_at=_FRESH_BYTES, *, mode='BACKFILL', recovering=False):
     status = 'saved' if data else ('missing' if error in ('013', '014') else 'retry')
     digest = None
     if data:
@@ -97,19 +134,17 @@ def save(db, number, path, data, error, collected_at=_FRESH_BYTES, *, mode='BACK
         if collected_at is _FRESH_BYTES:
             collected_at = datetime.now(KST)
         digest = hashlib.sha256(data).hexdigest()
-        base = ROOT / 'data' / 'dart'
-        if (not re.fullmatch('[0-9]{14}', number) or path.name != number + '.zip'
-                or path.parent.parent != base or not path.resolve().is_relative_to(base.resolve())):
-            raise ValueError('invalid destination')
-        try:
-            install(path, data)
-        except FileExistsError:
-            path = path.with_suffix('.' + digest + '.zip')
-            install(path, data)
 
     with db.transaction():
-        request_mode, = db.execute("""SELECT archive_request_mode FROM disclosure.filings
+        request_mode, day = db.execute("""SELECT archive_request_mode, receipt_date FROM disclosure.filings
             WHERE source='DART' AND filing_id=%s FOR UPDATE""", (number,)).fetchone()
+        if data:
+            expected = ROOT / 'data' / 'dart' / day.isoformat() / (number + '.zip')
+            if not re.fullmatch('[0-9]{14}', number) or path != expected:
+                raise ValueError('invalid destination')
+            path = _store_archive(db, number, path, digest, data, recovering=recovering)
+            if path is None:
+                return status
         previous = db.execute("""SELECT status FROM disclosure.documents
             WHERE source='DART' AND filing_id=%s""", (number,)).fetchone()
         if previous == ('saved',):
@@ -136,6 +171,13 @@ def save(db, number, path, data, error, collected_at=_FRESH_BYTES, *, mode='BACK
         if data:
             capture(db, number, mode, collected_at)
     return status
+
+
+def reserve_backfill(db, number):
+    # Collectors use autocommit. Commit the intent before a download or file
+    # installation can be interrupted, without overwriting the first choice.
+    db.execute("""UPDATE disclosure.filings SET archive_request_mode='BACKFILL'
+        WHERE source='DART' AND filing_id=%s AND archive_request_mode IS NULL""", (number,))
 
 
 def run(db, session, end, limit, key, *, start=None, prioritize_from=None, realtime_day=None):
@@ -171,6 +213,7 @@ def run(db, session, end, limit, key, *, start=None, prioritize_from=None, realt
         path = ROOT / 'data' / 'dart' / day.isoformat() / (number + '.zip')
         if not path.resolve().is_relative_to((ROOT / 'data' / 'dart').resolve()):
             raise StopDownload('invalid archive destination')
+        reserve_backfill(db, number)
         data, error, collected_at = download(session, key, number, path)
         status = save(db, number, path, data, error, collected_at)
         counts[status] += 1
@@ -191,11 +234,11 @@ def recover(db, number, digest, mode):
         base = ROOT / 'data' / 'dart'
         path = base / day.isoformat() / (number + '.zip')
         for candidate in (path, path.with_suffix('.' + digest + '.zip')):
-            if not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
+            if candidate.is_symlink() or not candidate.is_file() or not candidate.resolve().is_relative_to(base.resolve()):
                 continue
             data = candidate.read_bytes()
             if hashlib.sha256(data).hexdigest() == digest:
-                return save(db, number, path, data, None, collected_at=None, mode=mode)
+                return save(db, number, path, data, None, collected_at=None, mode=mode, recovering=True)
         raise ValueError('no matching local archive')
 
 

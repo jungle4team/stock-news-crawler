@@ -33,7 +33,8 @@ class DocumentsTests(unittest.TestCase):
         data, error, acquired = self.fetch()
         self.assertEqual((data, error), (self.response.content, None))
         self.assertIsNotNone(acquired.tzinfo)
-        self.assertEqual(self.path.read_bytes(), self.response.content)
+        self.assertFalse(self.path.exists())  # Only save() may allocate a path.
+        self.path.write_bytes(data)  # Simulate interruption after installation.
         self.assertEqual(self.fetch(), (self.response.content, None, None))
         self.session.get.assert_called_once()
 
