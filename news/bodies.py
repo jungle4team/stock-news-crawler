@@ -163,6 +163,17 @@ SCOPED_BODIES = {
     "뉴시스": '//div[contains(concat(" ",normalize-space(@class)," ")," viewer ")]//article',
     "오마이뉴스": '//div[contains(concat(" ",normalize-space(@class)," ")," at_contents ")]',
     "이데일리": '//div[contains(concat(" ",normalize-space(@class)," ")," news_body ")]',
+    "노컷뉴스": '//*[@id="pnlContent"]',
+    "한경비즈니스": '//*[@id="magazineView"]',
+    "한국경제TV": '//*[@id="divNewsContent"]',
+    "디지털데일리": '//div[contains(concat(" ",normalize-space(@class)," ")," article_content ")]',
+}
+# Only consider alternate layouts when the primary body is absent.
+ALTERNATE_BODIES = {
+    "KBS": '//div[@class="view_con_text" and not(ancestor::*[@id="mailHtmlContents"])]',
+    # A feature story has multiple paragraph blocks followed by a tip box.
+    "노컷뉴스": ('//*[@id="pnlWrap"]//div[@class="sec_b"]/div[@class="con_b"]'
+              '[div[@class="cb"] and div[@id="pnlJebo"]]'),
 }
 NON_BODY_CLASSES = {
     "국민일보": {"article_recommend", "origin_btn_wrap", "ad_wrap_content"},
@@ -173,15 +184,24 @@ NON_BODY_CLASSES = {
     "KBS": {"artical-btm"},
     "뉴시스": {"article_photo"},
     "오마이뉴스": {"omn-photo"},
+    "노컷뉴스": {"news-image", "fr-img-caption", "btn_lang", "news-related_n", "v_infotxt"},
+    "한경비즈니스": {"util-audio-area", "figure-caption"},
+    "디지털데일리": {"view_img", "favorite_news", "wcms_banner"},
 }
 NON_BODY_IDS = {
     "뉴시스": {"view_ad"},
     "오마이뉴스": {"dvCenterAd"},
+    "노컷뉴스": {"divCommonRelated", "pnlJebo"},
+    "디지털데일리": {"side_recom_news_list"},
+}
+NON_BODY_PATHS = {
+    "노컷뉴스": './/div[@class="summary_l"]/div[ul//a]',
+    "한경비즈니스": './/figure[.//img and not(.//table)]',
+    "한국경제TV": './div[a[contains(@href, "//www.hankyung.com/premium9")]]',
 }
 
 ARTICLE_PATHS = {
     **SCOPED_BODIES,
-    "한경비즈니스": '//div[@class="article-body"]',
     "헤럴드경제": '//*[@id="articleText"]',
     "시사저널": '//div[@class="article-body"]',
     "연합뉴스": '//div[@class="story-news article"]',
@@ -196,15 +216,17 @@ def article_element(data, publisher, *, doc=None):
     if doc is None:
         doc = fromstring(data.decode("utf-8", "replace"))
     nodes = doc.xpath(ARTICLE_PATHS[publisher])
-    if publisher == "KBS" and not nodes:
-        # The legacy layout can also occur inside a hidden copy for email.
-        nodes = doc.xpath('//div[@class="view_con_text" and not(ancestor::*[@id="mailHtmlContents"])]')
+    if not nodes and publisher in ALTERNATE_BODIES:
+        nodes = doc.xpath(ALTERNATE_BODIES[publisher])
     if len(nodes) != 1:
         return None
     node = nodes[0]
     if publisher in SCOPED_BODIES:
         if publisher == "이데일리":
             edaily.remove_widgets(node)
+        if publisher in NON_BODY_PATHS:
+            for item in node.xpath(NON_BODY_PATHS[publisher]):
+                item.drop_tree()
         excluded = NON_BODY_CLASSES.get(publisher, set())
         excluded_ids = NON_BODY_IDS.get(publisher, ())
         for item in node.xpath('.//*[@class or @id]'):

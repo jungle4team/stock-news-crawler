@@ -20,6 +20,10 @@ WRAPPERS = {
     "뉴시스": '<div class="viewer wide"><article>{}</article></div>',
     "오마이뉴스": '<div class="at_contents wide">{}</div>',
     "이데일리": '<div class="news_body wide">{}</div>',
+    "노컷뉴스": '<div id="pnlContent">{}</div>',
+    "한경비즈니스": '<div id="magazineView" class="article-body">{}</div>',
+    "한국경제TV": '<div id="divNewsContent">{}</div>',
+    "디지털데일리": '<div class="article_content wide">{}</div>',
 }
 
 
@@ -44,6 +48,21 @@ class ScopedBodyTests(unittest.TestCase):
                 self.assertIsNone(verified_text(page, "전혀 다른 사건의 요약문" * 4, name))
                 self.assertIsNone(read_article(page, name, "무관한 기사 제목"))
                 self.assertIsNone(read_article(page + b' "isAccessibleForFree": false', name, TITLE))
+                self.assertIsNone(verified_text(page + b' "isAccessibleForFree": false', BODY[:50], name))
+
+    def test_partial_generic_result_cannot_replace_the_lead_or_last_paragraph(self):
+        lead = "첫 매출은 260만원으로 작년보다 큰 폭으로 늘었다."
+        end = "마지막 예상치는 3.5%다."
+        for name, wrapper in WRAPPERS.items():
+            with self.subTest(name=name):
+                page = (HEAD + wrapper.format(lead + "<br>" + BODY + "<br>" + end) + RAIL).encode()
+                expected = "\n".join([lead, BODY.strip(), end])
+                with patch("news.direct.extract", return_value=BODY) as direct, \
+                        patch("news.bodies.extract", return_value=BODY) as repair:
+                    self.assertEqual(read_page(page, name, TITLE), (TITLE, expected))
+                    self.assertEqual(verified_text(page, BODY[:50], name), expected)
+                    direct.assert_not_called()
+                    repair.assert_not_called()
 
     def test_kmib_inline_cards_and_footer_do_not_pad_short_body(self):
         html = ('짧은 본문<div class="article_recommend flex">' + BODY +
@@ -94,6 +113,16 @@ class ScopedBodyTests(unittest.TestCase):
                 '<div id="view_ad02">광고</div>30평 또는<br>'
                 '<div id="view_ad01"><iframe></iframe>광고</div>'
             ),
+            "노컷뉴스": (
+                '<span class="news-image fr-img-caption"><span class="fr-inner">사진 설명</span></span>'
+                '<div><iframe>광고</iframe></div><a class="btn_lang">번역</a>'
+            ),
+            "한경비즈니스": (
+                '<div class="util-audio-area"><div id="audioBody">음성</div></div>'
+                '<figure class="article-figure"><img><figcaption>사진 설명</figcaption></figure>'
+            ),
+            "한국경제TV": '<img><div><a href="https://www.hankyung.com/premium9">구독하기</a></div>',
+            "디지털데일리": '<div class="view_img img_center"><img><p class="caption">사진 설명</p></div>',
         }
         for name, insert in inserts.items():
             with self.subTest(name=name):
@@ -105,3 +134,33 @@ class ScopedBodyTests(unittest.TestCase):
                 self.assertEqual(verified_text(page, BODY[:50], name), expected)
                 if name == "이데일리":
                     self.assertEqual(edaily.body_text(body), expected)
+
+    def test_nocut_feature_keeps_intro_and_paragraphs_but_not_related_series(self):
+        feature = ('<div id="pnlWrap"><div class="sec_b"><div class="con_b">'
+                   '<div class="summary_l"><div>도입</div><div><ul><li><a>다른 기사</a></li></ul></div></div>'
+                   '<div class="cb">첫 문단</div><div class="cb">' + BODY + '</div>'
+                   '<div id="divCommonRelated">추천</div><div id="pnlJebo">제보</div></div></div></div>')
+        page = (HEAD + feature).encode()
+        self.assertEqual(read_article(page, "노컷뉴스", TITLE), "도입\n첫 문단\n" + BODY.strip())
+        self.assertIsNone(read_article((HEAD + feature.replace("pnlWrap", "rail")).encode(), "노컷뉴스", TITLE))
+
+    def test_recommendations_and_timestamps_cannot_pad_article(self):
+        for name, html in {
+            "디지털데일리": '<ul id="side_recom_news_list"><li><p class="title">다른 기사</p>'
+                          '<span class="date">12:43</span></li></ul><div class="favorite_news">인기</div>',
+            "노컷뉴스": '<div class="news-related_n">다른 기사</div><div id="pnlJebo">제보</div>',
+        }.items():
+            for content in ("가" * 141, BODY):
+                with self.subTest(name=name, size=len(content)):
+                    page = (HEAD + WRAPPERS[name].format(content + html * 40) + html * 40).encode()
+                    expected = None if len(content) == 141 else content.strip()
+                    self.assertEqual(read_article(page, name, TITLE), expected)
+                    self.assertEqual(verified_text(page, content[:50], name), expected)
+
+    def test_tables_and_inline_figures_are_not_photo_captions(self):
+        table = '<table><tr><th>분기 매출</th><td>260만원</td></tr><tr><td>증감률</td><td>-2.5%</td></tr></table>'
+        for name in WRAPPERS:
+            with self.subTest(name=name):
+                html = '<div><span>요약</span></div><figure>' + table + '</figure>' + BODY
+                page = (HEAD + WRAPPERS[name].format(html)).encode()
+                self.assertEqual(read_article(page, name, TITLE), "요약\n분기 매출 260만원\n증감률 -2.5%\n" + BODY.strip())
