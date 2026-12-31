@@ -7,6 +7,7 @@
 | [신규 기사](#실시간-수집-옵션) | `crawler.py` 또는 `crawler.py --watch 한국경제` | `news.news_articles` | 등록 시 5분 간격 |
 | [과거 기사](#최근-3개월-과거-기사-수집) | `history.py --init`으로 초기화 후 `history.py` | `news.news_articles` | 수동 시작 |
 | [거시경제 지표](#거시경제-지표-8종의-과거-10년-수집) | `-m macro`로 초기 적재 후 `-m macro.incremental` | `macro.economic_indicators` | 등록 시 매일 09:00, 13:00 |
+| [당일 공시](docs/dart-intraday.md) | `-m disclosure.intraday` | 당일 목록과 검증한 ZIP | 별도 상시 실행, 기본 5분 대기 |
 | [공시 목록](#opendart-과거-1년-공시-목록) | `-m disclosure --as-of 2026-12-28` | `disclosure.filings` | 매일 01:10 전날까지 증분 수집 |
 | [공시 원문](#opendart-공시-원문-zip) | `-m disclosure.documents --as-of 2026-12-28` | `disclosure.documents`, `data/dart/` | 등록 시 매일 01:10 목록 수집 후 실행 |
 
@@ -387,7 +388,7 @@ WHERE source = 'DART' AND receipt_date >= DATE '2025-12-28'
 
 - 상장사(Y/K/N)의 최신 접수분부터 처리한 뒤 기타법인을 받는다. 대상을 줄여 시험하려면 `--limit 10`을 붙인다.
 - [공시서류 원본](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS001&apiId=2019003)을 `data/dart/접수일/접수번호.zip`에 저장한다. ZIP 내부의 접수번호.xml과 CRC를 확인하고 DB에 상대 경로, 바이트 수, SHA-256을 기록한다. 본문 추출은 별도 작업이다.
-- 재실행하면 저장 완료와 API의 자료 없음(013/014)은 건너뛴다. 일시적 오류는 재시도 후 실패하면 retry로 남겨 다음 실행에서 신규 건 이후에 처리한다. 요청 한도(020), HTTP 429, 연속 5건 실패, 디스크 여유 10 GiB 미만이면 중단한다. 동시에 두 수집기가 실행되지 않도록 PostgreSQL 잠금을 사용한다.
+- 재실행하면 저장 완료와 API의 자료 없음(013/014)은 건너뛴다. 일시적 오류는 재시도 후 실패하면 retry로 남겨 다음 실행에서 신규 건 이후에 처리한다. 요청 한도(020), HTTP 429, 연속 5건 실패, 디스크 여유 10 GiB 미만이면 중단한다. 같은 접수번호의 다운로드에는 PostgreSQL 잠금을 사용한다.
 - 아래 조회에서 pending은 미처리 건수다.
 
 ```sql
@@ -400,9 +401,7 @@ GROUP BY 1, 2;
 
 ### macOS에서 공시 원문 매일 이어받기
 
-전날(한국 시간) 접수된 신규 공시를 `REALTIME`으로 등록한다. 과거 누락분과 수동 소급 수집은 `BACKFILL`로 처리한다. 이미 등록한 신규 공시의 다운로드가 다음 날로 넘어가도 실시간 경로를 유지한다. [공시 모드 결정과 재시도](docs/dart-outbox.md)를 참고한다.
-
-기존 매일 01:10 작업이 2025-12-28부터 한국 시간 어제까지 완료 기록이 없거나 건수가 다른 날의 목록을 먼저 채운다. 이후 같은 기간의 미처리 원문 중 2026-12-28 이후 접수분을 우선하고, 재시도를 포함해 하루 최대 19,000건 처리한다. 목록과 재시도에 호출 여유를 둔 값이며 계정의 잔여 할당량을 보장하지 않는다.
+[당일 조회](docs/dart-intraday.md)에서 처음 본 접수번호는 REALTIME으로 등록한다. 기존 01:10 작업은 전날 전체를 다시 대조하고 2025-12-28부터 누락된 날짜를 보충한다. 이때 처음 찾은 공시는 BACKFILL로 처리하고 [최초 수집 경로](docs/dart-outbox.md)를 유지한다. 새벽에 처리할 ZIP은 최대 8,000건이며 목록과 재시도를 합산한 호출 한도에 도달하면 먼저 멈춘다.
 
 ```sh
 # 최초 한 번만 등록한다. 이미 설치된 plist는 덮어쓰지 않는다.

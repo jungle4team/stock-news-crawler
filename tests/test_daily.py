@@ -30,7 +30,7 @@ class DailyTests(TestCase):
         self.refresh.assert_called_once_with(self.db, ANY, end, self.api_key.return_value)
         self.assertEqual(self.run.call_args.kwargs['start'], daily.START)
         self.assertEqual(self.run.call_args.kwargs['prioritize_from'], daily.END)
-        self.assertEqual(self.run.call_args.kwargs['realtime_day'], end - timedelta(days=1))
+        self.assertNotIn('realtime_day', self.run.call_args.kwargs)
         self.assertEqual(self.run.call_args.args[2], end)
         self.subprocess.run.assert_not_called()
 
