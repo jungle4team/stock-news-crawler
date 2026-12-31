@@ -28,6 +28,46 @@ WRAPPERS = {
 
 
 class ScopedBodyTests(unittest.TestCase):
+    def test_wowtv_subscription_does_not_remove_mixed_text_or_table(self):
+        link = '<a href="https://www.hankyung.com/premium9?src=news"><strong>구독하기</strong></a>'
+        mixed = ('<div><p>첫 문단의 임금은 260만원이다.</p>'
+                 '<table><tr><th>수당</th><td>260만원</td></tr></table>'
+                 + link + '바로 뒤 문장</div><p>' + BODY + '</p>')
+        expected = '첫 문단의 임금은 260만원이다.\n수당 260만원\n바로 뒤 문장\n' + BODY.strip()
+        page = (HEAD + WRAPPERS['한국경제TV'].format(mixed)).encode()
+        self.assertEqual(read_page(page, '한국경제TV', TITLE), (TITLE, expected))
+        self.assertEqual(verified_text(page, BODY[:50], '한국경제TV'), expected)
+
+    def test_wowtv_only_discards_recognized_subscription_links(self):
+        for href, label, kept in (
+            ('http://www.hankyung.com/premium9', '구독', False),
+            ('//www.hankyung.com/premium9/#offer', '구독 하기', False),
+            ('https://www.hankyung.com/premium9', '구독 서비스 가격 인상', True),
+            ('https://www.hankyung.com/premium99', '구독', True),
+            ('https://other.invalid/premium9', '구독', True),
+            ('https://other.invalid/?next=//www.hankyung.com/premium9', '구독', True),
+            ('https://[invalid', '구독', True),
+        ):
+            with self.subTest(href=href, label=label):
+                link = f'<a href="{href}">{label}</a>'
+                if not kept:
+                    link = '<span>' + link + '</span>'
+                markup = '<div>매출 1200' + link + '2025년 전망</div>' + BODY
+                page = (HEAD + WRAPPERS['한국경제TV'].format(markup)).encode()
+                expected = '매출 1200' + (label if kept else ' ') + '2025년 전망\n' + BODY.strip()
+                self.assertEqual(read_article(page, '한국경제TV', TITLE), expected)
+                self.assertEqual(verified_text(page, BODY[:50], '한국경제TV'), expected)
+
+    def test_wowtv_subscription_does_not_pad_short_body(self):
+        link = '<a href="https://www.hankyung.com/premium9">구독하기</a>'
+        for size in (149, 150):
+            with self.subTest(size=size):
+                body = '가' * size
+                page = (HEAD + WRAPPERS['한국경제TV'].format('<div>' + body + link + '</div>')).encode()
+                expected = body if size == 150 else None
+                self.assertEqual(read_article(page, '한국경제TV', TITLE), expected)
+                self.assertEqual(verified_text(page, body[:45], '한국경제TV'), expected)
+
     def test_removed_inline_text_and_photo_containers(self):
         for name, fragment, result in (
             ("매일경제", '삼성<span class="is_blind">새 창</span>전자 주가', "삼성전자 주가"),

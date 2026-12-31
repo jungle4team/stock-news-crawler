@@ -17,7 +17,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from lxml import etree
@@ -199,7 +199,6 @@ NON_BODY_IDS = {
 NON_BODY_PATHS = {
     "노컷뉴스": './/div[@class="summary_l"]/div[ul//a]',
     "한경비즈니스": './/figure[.//img and not(.//table)]',
-    "한국경제TV": './div[a[contains(@href, "//www.hankyung.com/premium9")]]',
 }
 
 ARTICLE_PATHS = {
@@ -214,6 +213,22 @@ ARTICLE_PATHS = {
 }
 
 
+def _remove_wowtv_subscriptions(node):
+    # A subscription link can share its parent with article paragraphs and tables.
+    for link in node.xpath('.//a[@href]'):
+        if "".join(link.text_content().split()) not in {"구독", "구독하기"}:
+            continue
+        try:
+            url = urlsplit(link.get("href"))
+        except ValueError:
+            continue
+        if (url.scheme in ("", "http", "https") and url.hostname == "www.hankyung.com"
+                and url.path in ("/premium9", "/premium9/")):
+            # Keep the link's tail and a boundary between adjacent numbers.
+            link.tail = " " + (link.tail or "")
+            link.drop_tree()
+
+
 def article_element(data, publisher, *, doc=None):
     if doc is None:
         doc = fromstring(data.decode("utf-8", "replace"))
@@ -226,6 +241,8 @@ def article_element(data, publisher, *, doc=None):
     if publisher in SCOPED_BODIES:
         if publisher == "이데일리":
             edaily.remove_widgets(node)
+        elif publisher == "한국경제TV":
+            _remove_wowtv_subscriptions(node)
         if publisher in NON_BODY_PATHS:
             for item in node.xpath(NON_BODY_PATHS[publisher]):
                 drop_excluded(item)
