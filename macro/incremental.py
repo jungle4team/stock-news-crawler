@@ -62,6 +62,19 @@ def monthly_exports(fetch, first, last, times):
         yield point
 
 
+def treasury_points(fetch, start, stop):
+    month = src.month_shift(start, 0)
+    url = src.TREASURY.replace("field_tdr_date_value=", "field_tdr_date_value_month=")
+    while month < stop:
+        raw = fetch(url + month.strftime("%Y%m"))
+        for p in src.yields(raw, month.year):
+            if p.day.month != month.month:
+                raise ValueError("Treasury returned the wrong month")
+            if start <= p.day < stop:
+                yield p
+        month = src.month_shift(month, 1)
+
+
 def new_points(fetch, code, after, today, times):
     """The watermark is exclusive. Never invoke the ten-year collect() path."""
     if code in RATES:
@@ -74,16 +87,7 @@ def new_points(fetch, code, after, today, times):
     elif code in MARKETS:
         yield from market_points(fetch, code, after, today)
     elif code == "US_TREASURY_10Y":
-        month = src.month_shift(after + DAY, 0)
-        while month <= today:
-            url = src.TREASURY.replace("field_tdr_date_value=", "field_tdr_date_value_month=")
-            raw = fetch(url + month.strftime("%Y%m"))
-            for p in src.yields(raw, month.year):
-                if p.day.month != month.month:
-                    raise ValueError("Treasury returned the wrong month")
-                if after < p.day <= today:
-                    yield p
-            month = src.month_shift(month, 1)
+        yield from treasury_points(fetch, after + DAY, today + DAY)
     else:
         first, last = src.month_shift(after, 1), src.month_shift(today, -1)
         if first > last:

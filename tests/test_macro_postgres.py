@@ -1,4 +1,5 @@
 """Synthetic macro imports in a disposable PostgreSQL cluster."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ from unittest.mock import Mock, patch
 
 import psycopg
 
-from macro import incremental, releases, sources as src
+from macro import incremental, reconcile, releases, sources as src
 from macro.__main__ import store, ten_years_before, validate
 from macro.rules import INDICATORS, POLICY
 
@@ -215,6 +216,59 @@ class MacroPostgresTests(unittest.TestCase):
         self.assertEqual(store(self.db, [replace(self.cpi, url="https://example.org/new")]), (0, 0))
         self.assertEqual(self.db.execute("""SELECT collected_at, released_at, source_url
             FROM macro.economic_indicators""").fetchone(), (first, corrected, "https://example.org/new"))
+        self.assertEqual(self.one("SELECT count(*) FROM macro.indicator_revisions"), 0)
+
+    def test_incremental_skips_old_key_then_range_cli_repairs_it_once(self):
+        store(self.db, [self.cpi])
+        march = date(2001, 3, 1)
+        payload = {"status": "REQUEST_SUCCEEDED", "Results": {"series": [
+            {"seriesID": "CUUR0000SA0", "data": [
+                {"period": "M01", "year": "2001", "value": "102.75"},
+                {"period": "M03", "year": "2001", "value": "103"}]}]}}
+        fetch = Mock(return_value=json.dumps(payload))
+        now = datetime(2001, 4, 15, tzinfo=incremental.KST)
+        with (patch.object(incremental, "CODES", ("US_CPI",)),
+              patch.object(incremental, "read_events", return_value=[]),
+              patch.object(incremental, "find_time", return_value=None)):
+            self.assertEqual(incremental.update(self.db, fetch, now), (1, 0))
+            self.assertEqual(incremental.update(self.db, fetch, now), (0, 0))
+        self.assertEqual(self.one("SELECT min(actual_value) FROM macro.economic_indicators"), 103)
+        self.assertEqual(self.one("SELECT count(*) FROM macro.indicator_revisions"), 0)
+        payload["Results"]["series"][0]["data"].extend([
+            {"period": "M02", "year": "2001", "value": "-"},
+            {"period": "M04", "year": "2001", "value": "999"}])
+        fetch.return_value = json.dumps(payload)
+        argv = ["macro.reconcile", "--code", "US_CPI", "--start", "2001-01-01", "--end", "2001-05-01"]
+        with (patch("sys.argv", argv), patch.object(reconcile, "database", return_value=nullcontext(self.db)),
+              patch.object(reconcile, "fetcher", return_value=fetch), patch("builtins.print") as output):
+            reconcile.main()
+            output.assert_called_once_with("US_CPI: inserted 1, revised 1.")
+            reconcile.main()
+            output.assert_called_with("US_CPI: inserted 0, revised 0.")
+        self.assertEqual(self.db.execute("""SELECT reference_date, actual_value
+            FROM macro.economic_indicators ORDER BY reference_date""").fetchall(),
+            [(self.cpi.day, Decimal("102.75")), (date(2001, 2, 1), None), (march, 103)])
+        self.assertEqual(self.one("SELECT count(*) FROM macro.indicator_revisions"), 1)
+        self.assertEqual(self.one("SELECT (prior_row->>'actual_value')::numeric FROM macro.indicator_revisions"),
+                         self.cpi.value)
+
+    def test_omitted_keys_abort_and_release_lock(self):
+        store(self.db, [self.cpi, replace(self.cpi, day=date(2001, 2, 1))])
+        with (patch.object(reconcile, "historical_points", return_value=[replace(self.cpi, value=Decimal(0))]),
+              self.assertRaisesRegex(ValueError, "omitted")):
+            reconcile.reconcile(self.db, Mock(), "US_CPI", self.cpi.day, date(2001, 3, 1))
+        self.assertEqual(self.one("SELECT min(actual_value) FROM macro.economic_indicators"), self.cpi.value)
+        self.assertEqual(self.one("SELECT count(*) FROM macro.indicator_revisions"), 0)
+        self.assertEqual(self.one("""SELECT count(*) FROM pg_locks
+            WHERE pid=pg_backend_pid() AND locktype='advisory'"""), 0)
+
+    def test_older_export_bulletin_cannot_reverse_a_revision(self):
+        p = src.Point("KR_CHIP_EXPORTS", self.cpi.day, Decimal(1234), "USD million",
+                      "MOTIR", "https://example.org/export", "M", report=date(2001, 3, 1))
+        store(self.db, [p])
+        older = replace(p, report=date(2001, 2, 1), value=Decimal(1000))
+        self.assertEqual(store(self.db, [older]), (0, 0))
+        self.assertEqual(self.one("SELECT actual_value FROM macro.economic_indicators"), p.value)
         self.assertEqual(self.one("SELECT count(*) FROM macro.indicator_revisions"), 0)
 
     def test_failure_after_history_insert_rolls_back_both_tables(self):

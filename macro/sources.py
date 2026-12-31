@@ -231,7 +231,7 @@ def export_pdf(fetch, url):
     return fetch(pdf_url), pdf_url
 
 
-def exports(fetch, first, last):
+def exports(fetch, first, last, *, latest=False):
     # One November release covers the preceding December through November.
     # Prefer a later report where the statistical annexes overlap.
     reports = export_reports(fetch, first, last)
@@ -240,8 +240,12 @@ def exports(fetch, first, last):
         options = [d for d in reports if last <= d <= month_shift(last, 12)]
         if not options:
             raise ValueError(f"No official export report covering {last}")
-        month = next((d for d in options if d.month == 11), min(options))
-        published, url = reports[month]
+        # A targeted recheck needs the newest overlapping annex, including
+        # revisions published after the requested reference period.
+        month = max(options) if latest else next((d for d in options if d.month == 11), min(options))
+        # An annual table may only cover Jan-Dec, excluding the previous Dec.
+        # Do not pick that same report again when the cursor has not advanced.
+        published, url = reports.pop(month)
         raw, pdf_url = export_pdf(fetch, url)
         points = chip_report(raw, month, published, pdf_url)
         for point in points:
