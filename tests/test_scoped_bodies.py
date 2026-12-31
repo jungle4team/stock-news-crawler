@@ -160,6 +160,20 @@ class ScopedBodyTests(unittest.TestCase):
                 if name == "이데일리":
                     self.assertEqual(edaily.body_text(markup), expected)
 
+    def test_unwrapped_images_keep_numbers_apart_without_splitting_inline_units(self):
+        for image in ('<img src="photo.jpg" style="display:block">',
+                      '<img src="photo.jpg">', '<span><img src="photo.jpg"></span>'):
+            markup = ('지난해 매출 <strong>1200</strong>' + image
+                      + '<span>2025년</span>부터 목표 <em>5만</em>2000원<br>' + BODY)
+            expected = '지난해 매출 1200\n2025년부터 목표 5만2000원\n' + BODY.strip()
+            for name in ('한국경제TV', '이데일리'):
+                with self.subTest(name=name, image=image):
+                    page = (HEAD + WRAPPERS[name].format(markup)).encode()
+                    self.assertEqual(read_page(page, name, TITLE), (TITLE, expected))
+                    self.assertEqual(verified_text(page, BODY[:50], name), expected)
+            with self.subTest(source='이데일리 목록', image=image):
+                self.assertEqual(edaily.body_text(markup), expected)
+
     def test_unscoped_fallback_keeps_legacy_spacing(self):
         page = b'<div id="articleText">1<p>2</p>3<aside>x</aside>4<li>5</li>6</div>'
         self.assertEqual(article_element(page, "헤럴드경제"), "12\n3456")

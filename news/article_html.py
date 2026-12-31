@@ -6,11 +6,14 @@ def access_restricted(data):
     return re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.IGNORECASE) is not None
 
 
-BLOCK_TAGS = frozenset("""
-    address article aside blockquote br caption center dd details dialog div dl dt fieldset
-    figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li main menu nav
-    ol p pre section summary table tbody tfoot thead tr ul
-""".split())
+# Even a standalone photo can separate the last number in a caption from a year.
+LINE_BREAK_TAGS = frozenset({
+    "address", "article", "aside", "blockquote", "br", "caption", "center", "dd",
+    "details", "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure",
+    "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr",
+    "iframe", "img", "li", "main", "menu", "nav", "ol", "p", "pre", "section",
+    "summary", "table", "tbody", "tfoot", "thead", "tr", "ul",
+})
 
 
 PHOTO_CLASSES = {"news-image", "fr-img-caption", "omn-photo", "article_photo", "figure-caption", "view_img"}
@@ -20,7 +23,7 @@ def drop_excluded(node):
     """Separate removed blocks while keeping words around inline controls intact."""
     if (PHOTO_CLASSES.intersection(node.classes)
             or (node.tag == "td" and "caption" in node.classes)
-            or any(item.tag in BLOCK_TAGS or item.tag in ("img", "iframe") for item in node.iter())):
+            or any(item.tag in LINE_BREAK_TAGS for item in node.iter())):
         node.tail = "\n" + (node.tail or "")
     node.drop_tree()
 
@@ -35,7 +38,7 @@ def visible_text(node, *, separate_cells):
             child.drop_tree()
     if separate_cells:
         for child in node.iterdescendants():
-            if child.tag in BLOCK_TAGS:
+            if child.tag in LINE_BREAK_TAGS:
                 child.text = "\n" + (child.text or "")
                 child.tail = "\n" + (child.tail or "")
             elif child.tag in ("td", "th"):
