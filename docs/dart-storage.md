@@ -8,7 +8,11 @@
 | 원문 조회 뷰의 archive.relative_path | `2026-12-28/20261228000001.zip` |
 | S3 객체 키 예시 | `crawler/dart/2026-12-28/20261228000001.zip` |
 
-AI 워커는 정확한 원문 키 세 열로 `pipeline.document_versions`를 조회한 뒤 입력의 상대 경로를 그대로 접두어에 붙인다. 수정본의 해시 파일명을 임의로 재구성하지 않는다. 워커는 비공개 버킷의 해당 접두어에 읽기 권한만, 수집기는 읽기와 조건부 쓰기 권한만 부여한다. 미존재와 접근 거부를 구분할 수 있도록 수집기에는 전용 버킷의 목록 조회 권한도 검토한다. 403 응답은 접근 오류로 처리한다. 삭제·공개 권한은 필요 없다. [S3 조건부 쓰기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)를 버킷 정책으로도 강제하고 공개 접근을 차단한다.
+AI 워커는 정확한 원문 키 세 열로 `pipeline.document_versions`를 조회한 뒤 입력의 상대 경로를 그대로 접두어에 붙인다. 수정본의 해시 파일명을 임의로 재구성하지 않는다. AI 워커에는 비공개 버킷의 해당 접두어에 대한 읽기 권한만 부여한다.
+
+수집기·백필·이관 명령(대조·복사·복원)의 실행 역할에는 해당 접두어의 객체 읽기 권한(`s3:GetObject`)과 **해당 버킷의 `s3:ListBucket` 권한이 필수**다. 수집기와 S3로 복사하는 이관 명령에는 조건부 쓰기 권한(`s3:PutObject`)도 부여한다.
+
+[AWS GetObject 문서](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)에 따르면 `s3:ListBucket`이 없으면 존재하지 않는 키를 읽을 때 404 대신 403 Access Denied가 반환된다. 크롤러는 403을 접근 장애(`StorageUnavailable`)로 처리한다. 이 경우 수집기는 신규 원문을 확인하다가 OpenDART 호출 전에 중단되고, 백필과 이관 대조도 누락된 객체를 읽는 순간 중단된다. 삭제·공개 권한은 필요 없다. [S3 조건부 쓰기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)를 버킷 정책으로도 강제하고 공개 접근을 차단한다.
 
 1. `disclosure.documents.save`가 접수번호 행 잠금 안에서 이전 버전의 키를 대조하고 SHA-256 체크섬과 `IfNoneMatch='*'`로 저장한다. 412는 기존 바이트를 대조하고 409·전송 실패는 중단한다. 조건부 쓰기와 재조회 동안 한 접수번호의 잠금이 유지된다.
 2. 원격에서도 크기·해시·XML·CRC를 확인한 뒤 saved 상태와 스냅샷·Outbox를 커밋한다. 실패 시 같은 모드로 재시도한다. 업로드만 남은 경우 [복구 명령](dart-outbox.md)에 원래 SHA-256을 지정한다. 중단 후 재사용한 ZIP에 수집 시각을 추정하지 않는다.
