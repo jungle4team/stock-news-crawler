@@ -100,7 +100,7 @@ def new_points(fetch, code, after, today, times):
             raise ValueError(f"Unknown indicator {code}")
 
 
-def prepare(fetch, code, after, now, times):
+def prepare(fetch, code, after, now, times, *, last_effective=None):
     if now.utcoffset() is None:
         raise ValueError("Missing collection timezone")
     now = now.astimezone(KST)
@@ -111,6 +111,8 @@ def prepare(fetch, code, after, now, times):
         validate_point(p)
         if p.code != code or not after < p.day <= now.date() or p.day in seen:
             raise ValueError(f"Invalid incremental observation: {code} {p.day}")
+        if last_effective is not None and p.effective < last_effective:
+            raise ValueError(f"{code} {p.day}: effective date moved backwards")
         seen.add(p.day)
         key = (code, p.effective or p.day)
         if p.value is not None and key not in times and (code in RATES or code in BLS_IDS):
@@ -148,7 +150,7 @@ def update(db, fetch, now):
                 indicator_code, reference_date, effective_from, released_at
             FROM macro.economic_indicators WHERE indicator_code = ANY(%s)
             ORDER BY indicator_code, reference_date DESC""", (list(CODES),)).fetchall()
-        markers = {code: day for code, day, _, _ in latest}
+        markers = {code: (day, effective) for code, day, effective, _ in latest}
         times = {(code, day): stamp for code, day, stamp in read_events()}
         for code, _, effective, stamp in latest:
             if effective and stamp:
@@ -158,8 +160,8 @@ def update(db, fetch, now):
             try:
                 if code not in markers:
                     raise ValueError("Missing baseline. Run the initial macro import first.")
-                after = markers[code]
-                records = prepare(fetch, code, after, now, times)
+                after, last_effective = markers[code]
+                records = prepare(fetch, code, after, now, times, last_effective=last_effective)
                 inserted = append(db, records)
                 added += inserted
                 LOG.info("%s after=%s inserted=%d", code, after, inserted)

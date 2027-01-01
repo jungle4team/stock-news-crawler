@@ -36,14 +36,20 @@ def store(db, rows):
 
 
 def _merge(db):
-    conflict = db.execute("""SELECT s.indicator_code, s.reference_date
+    # Daily expansion can hide a missing policy decision by carrying an older
+    # level forward. Reject the entire batch before saving any revisions.
+    conflict = db.execute("""SELECT s.indicator_code, s.reference_date,
+            s.effective_from < m.effective_from AS regressed
         FROM pg_temp.stage_indicators s
         JOIN macro.economic_indicators m USING (indicator_code, reference_date)
         WHERE (m.frequency, m.unit) IS DISTINCT FROM (s.frequency, s.unit)
            OR (m.source_timezone IS NOT NULL AND m.source_timezone <> s.source_timezone)
+           OR s.effective_from < m.effective_from
         LIMIT 1""").fetchone()
     if conflict:
-        raise ValueError(f"{conflict[0]} {conflict[1]}: stored frequency/unit/timezone mismatch")
+        code, day, regressed = conflict
+        reason = "effective date moved backwards" if regressed else "stored frequency/unit/timezone mismatch"
+        raise ValueError(f"{code} {day}: {reason}")
 
     # A narrower export replay can find an older bulletin for an overlapping month.
     db.execute("""DELETE FROM pg_temp.stage_indicators s USING macro.economic_indicators m

@@ -73,7 +73,10 @@ def fed_changes(raw):
 
 def policy(code, name, url, changes, start, stop):
     # Produce daily levels from effective dates, including the pre-window rate.
-    changes = sorted(changes)
+    changes = sorted(changes, key=lambda change: change[0])
+    for previous, current in zip(changes, changes[1:]):
+        if previous[0] == current[0]:
+            raise ValueError(f"{code}: duplicate effective date {current[0]}")
     if not changes or changes[0][0] > start:
         raise ValueError(f"{code}: no starting rate")
     i = 0

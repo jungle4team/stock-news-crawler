@@ -252,6 +252,34 @@ class MacroPostgresTests(unittest.TestCase):
         self.assertEqual(self.one("SELECT (prior_row->>'actual_value')::numeric FROM macro.indicator_revisions"),
                          self.cpi.value)
 
+    def test_missing_or_duplicate_policy_change_cannot_rewrite_daily_levels(self):
+        first, change, end = date(2001, 1, 1), date(2001, 1, 3), date(2001, 1, 6)
+        code = "KR_BASE_RATE"
+        points = list(src.policy(code, "BOK", src.BOK,
+                                 [(first, Decimal(2), None), (change, Decimal(3), None)], first, end))
+        store(self.db, points)
+
+        def feed(*rows):
+            data = "".join(f"<tr><td>2001</td><td>1월 {day}일</td><td>{level}</td></tr>"
+                           for day, level in rows)
+            return Mock(return_value=f"<table>{data}</table>".encode())
+
+        with self.assertRaisesRegex(ValueError, "effective"):
+            reconcile.reconcile(self.db, feed((1, 2)), code, first, end)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            reconcile.reconcile(self.db, feed((1, 2), (3, 3), (3, 4)), code, first, end)
+        with (patch.object(incremental, "CODES", (code,)), patch.object(incremental, "read_events", return_value=[]),
+              self.assertLogs("macro", level="ERROR")):
+            result = incremental.update(self.db, feed((1, 2)), datetime(2001, 1, 8, tzinfo=incremental.KST))
+            self.assertEqual(result, (0, 1))
+        self.assertEqual(self.db.execute("""SELECT actual_value, effective_from
+            FROM macro.economic_indicators ORDER BY reference_date""").fetchall(),
+            [(2, first)] * 2 + [(3, change)] * 3)
+        self.assertEqual(self.one("SELECT count(*) FROM macro.indicator_revisions"), 0)
+        # A correction to the value of an existing decision is still valid.
+        self.assertEqual(reconcile.reconcile(self.db, feed((1, 2), (3, 4)), code, first, end), (0, 3))
+        self.assertEqual(reconcile.reconcile(self.db, feed((1, 2), (3, 4)), code, first, end), (0, 0))
+
     def test_omitted_keys_abort_and_release_lock(self):
         store(self.db, [self.cpi, replace(self.cpi, day=date(2001, 2, 1))])
         with (patch.object(reconcile, "historical_points", return_value=[replace(self.cpi, value=Decimal(0))]),
