@@ -44,6 +44,32 @@ class HistoricalPointsTests(unittest.TestCase):
             self.assertEqual((point.day, point.effective, point.status),
                              (date(year, 1, 2), date(year, 1, 1), "in_effect"))
 
+    def test_export_recheck_searches_both_titles_for_newer_annex(self):
+        def fetch(url):
+            if "수출입 동향" in url:
+                month, posted = 1, "2001-02-01"
+            else:
+                month, posted = 2, "2001-03-01"
+            return (f'<table><tr><td><a href="/kor/{month}/view">2001년 {month}월 수출입동향</a>'
+                    f'{posted}</td></tr></table>').encode()
+
+        day = date(2001, 1, 1)
+        point = src.Point("KR_CHIP_EXPORTS", day, Decimal(1123), "USD million", "MOTIR",
+                          "https://example.org/annex", "M", report=date(2001, 3, 1))
+        with (patch.object(src, "export_pdf", return_value=(b"", point.url)),
+              patch.object(src, "chip_report", return_value=[point]) as parse):
+            row, = reconcile.historical_points(fetch, point.code, day, date(2001, 2, 1))
+        self.assertEqual(row, point)
+        parse.assert_called_once_with(b"", date(2001, 2, 1), point.report, point.url)
+
+    def test_export_table_preserves_zero_and_checks_number_grouping(self):
+        day = date(2001, 11, 1)
+        header = "품목별 수출 추이 (백만 달러) 11월 12월 1월 2월 3월 4월 5월 6월 7월 8월 9월 10월 11월 "
+        text = header + "반도체 100,000 0 999 " + "1,234 " * 11 + "(1.0)"
+        self.assertEqual(src.chip_row(text, day), [0, 999] + [1234] * 11)
+        with self.assertRaisesRegex(ValueError, "semiconductor"):
+            src.chip_row(text.replace("999", "9,99"), day)
+
     def test_export_recheck_prefers_latest_covering_bulletin(self):
         # An annual table ends in December but lacks the previous December.
         day = date(2000, 12, 1)

@@ -167,7 +167,7 @@ def chip_row(text, month):
     if not found:
         return None
     amounts = found[1].split()
-    if len(amounts) != 14 or not all(re.fullmatch(r"\d{1,3}(?:,\d{3})+", n) for n in amounts):
+    if len(amounts) != 14 or not all(re.fullmatch(r"\d{1,3}(?:,\d{3})*", n) for n in amounts):
         raise ValueError(f"unexpected semiconductor row for {month}: {amounts}")
     monthly = amounts[1:-1] if annual else amounts[1:]
     return [Decimal(n.replace(",", "")) for n in monthly]
@@ -187,10 +187,11 @@ def chip_report(raw, month, published, url):
     raise ValueError(f"No monthly semiconductor export table in {url}")
 
 
-def export_reports(fetch, first, last, *, recent=False):
+def export_reports(fetch, first, last, *, recent=False, latest=False):
     """Find dated monthly bulletins, excluding the similarly named ICT reports."""
     reports = {}
     for keyword in ("수출입 동향", "수출입동향"):
+        oldest = None
         for page in range(1, 6):
             size = 10 if recent else 100
             url = (f"{MOT}?searchCondition=1&searchKeyword={keyword}"
@@ -214,10 +215,15 @@ def export_reports(fetch, first, last, *, recent=False):
                 published = date.fromisoformat(pub[0])
                 month = month_shift(published, -1)
                 if month.month == int(match[1]):
-                    reports.setdefault(month, (published, urljoin(MOT, link.get("href").split("?")[0])))
-            cutoff = first if recent else month_shift(first, 11)
-            if len(rows) < size or (reports and min(reports) <= cutoff):
+                    oldest = month if oldest is None else min(month, oldest)
+                    if month not in reports or published > reports[month][0]:
+                        reports[month] = (published, urljoin(MOT, link.get("href").split("?")[0]))
+            cutoff = first if recent or latest else month_shift(first, 11)
+            if len(rows) < size or (oldest is not None and oldest <= cutoff):
                 break
+        # The other spelling may find a newer report covering the same month.
+        if latest:
+            continue
         if last in reports and (recent or all(date(y, 11, 1) in reports
                                                for y in range(first.year+1, last.year+1))):
             break
@@ -237,7 +243,7 @@ def export_pdf(fetch, url):
 def exports(fetch, first, last, *, latest=False):
     # One November release covers the preceding December through November.
     # Prefer a later report where the statistical annexes overlap.
-    reports = export_reports(fetch, first, last)
+    reports = export_reports(fetch, first, last, latest=latest)
     result = {}
     while last >= first:
         options = [d for d in reports if last <= d <= month_shift(last, 12)]
