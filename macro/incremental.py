@@ -10,7 +10,7 @@ from . import sources as src
 from .http import fetcher
 from .releases import read_events
 from .rules import validate_point, validate_release
-from .storage import COLUMNS, record
+from .storage import COLUMNS, collection_lock, record
 from .publication import chip_time, find_time
 
 KST = ZoneInfo("Asia/Seoul")
@@ -142,10 +142,10 @@ def append(db, records):
 
 def update(db, fetch, now):
     """Keep successful sources committed even if another publisher is down."""
-    if not db.execute("SELECT pg_try_advisory_lock(34278,4)").fetchone()[0]:
-        LOG.info("Another macro import is active, skipping this run")
-        return 0, 0
-    try:
+    with collection_lock(db) as acquired:
+        if not acquired:
+            LOG.info("Another macro import is active, skipping this run")
+            return 0, 0
         latest = db.execute("""SELECT DISTINCT ON (indicator_code)
                 indicator_code, reference_date, effective_from, released_at
             FROM macro.economic_indicators WHERE indicator_code = ANY(%s)
@@ -169,8 +169,6 @@ def update(db, fetch, now):
                 failed += 1
                 LOG.exception("%s failed, will retry from the last saved date", code)
         return added, failed
-    finally:
-        db.execute("SELECT pg_advisory_unlock(34278,4)")
 
 
 def main():

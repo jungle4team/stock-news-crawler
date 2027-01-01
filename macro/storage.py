@@ -1,4 +1,5 @@
 """Shared observation layout and atomic full/range imports."""
+from contextlib import contextmanager
 from pathlib import Path
 
 from .releases import read_events
@@ -7,6 +8,17 @@ from .rules import INDICATORS, validate_point
 
 COLUMNS = """indicator_code, reference_date, frequency, unit, actual_value, upper_value,
              effective_from, source, source_url, report_date, status, source_timezone, released_at"""
+
+
+@contextmanager
+def collection_lock(db):
+    """Serialize source reads through commit without a transaction across HTTP."""
+    acquired = db.execute("SELECT pg_try_advisory_lock(34278,4)").fetchone()[0]
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            db.execute("SELECT pg_advisory_unlock(34278,4)")
 
 
 def record(p, stamp):

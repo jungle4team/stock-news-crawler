@@ -9,7 +9,7 @@ from news.database import database
 from . import sources as src
 from .http import fetcher
 from .rules import validate_point
-from .storage import store
+from .storage import collection_lock, store
 
 
 def ten_years_before(stop):
@@ -70,10 +70,13 @@ def main():
                         default=datetime.now(ZoneInfo("Asia/Seoul")).date(),
                         help="exclusive day cutoff (KST), uses previous 120 calendar months")
     stop = parser.parse_args().as_of
-    with requests.Session() as session:
-        rows = list(collect(fetcher(session), stop))
-    validate(rows, stop)
-    with database() as db:
+    # A later replay must not commit while an older ten-year download is in flight.
+    with database() as db, collection_lock(db) as acquired:
+        if not acquired:
+            raise RuntimeError("Another macro import is active")
+        with requests.Session() as session:
+            rows = list(collect(fetcher(session), stop))
+        validate(rows, stop)
         added, updated = store(db, rows)
     print(f"Checked {len(rows)} rows. Inserted {added}, revised {updated}.")
     for code in sorted({p.code for p in rows}):

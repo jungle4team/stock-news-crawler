@@ -10,7 +10,7 @@ from . import sources as src
 from .http import fetcher
 from .incremental import BLS_IDS, DAY, RATES, monthly_statistics, treasury_points
 from .rules import INDICATORS
-from .storage import store
+from .storage import collection_lock, store
 
 
 def check_window(code, start, end):
@@ -43,9 +43,9 @@ def historical_points(fetch, code, start, end):
 def reconcile(db, fetch, code, start, end):
     """Repair earlier gaps without moving the incremental high-water mark."""
     check_window(code, start, end)
-    if not db.execute("SELECT pg_try_advisory_lock(34278,4)").fetchone()[0]:
-        raise RuntimeError("Another macro import is active")
-    try:
+    with collection_lock(db) as acquired:
+        if not acquired:
+            raise RuntimeError("Another macro import is active")
         latest = db.execute("""SELECT max(reference_date) FROM macro.economic_indicators
             WHERE indicator_code = %s""", (code,)).fetchone()[0]
         if latest is None or latest < start:
@@ -66,8 +66,6 @@ def reconcile(db, fetch, code, start, end):
         if omitted:
             raise ValueError(f"{code}: source omitted {len(omitted)} stored keys from {min(omitted)}")
         return store(db, rows)
-    finally:
-        db.execute("SELECT pg_advisory_unlock(34278,4)")
 
 
 def main():

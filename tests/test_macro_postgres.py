@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 import psycopg
 
-from macro import incremental, reconcile, releases, sources as src
+from macro import __main__ as full, incremental, reconcile, releases, sources as src
 from macro.__main__ import store, ten_years_before, validate
 from macro.rules import INDICATORS, POLICY
 
@@ -279,6 +279,33 @@ class MacroPostgresTests(unittest.TestCase):
         # A correction to the value of an existing decision is still valid.
         self.assertEqual(reconcile.reconcile(self.db, feed((1, 2), (3, 4)), code, first, end), (0, 3))
         self.assertEqual(reconcile.reconcile(self.db, feed((1, 2), (3, 4)), code, first, end), (0, 0))
+
+    def test_full_import_serializes_fetch_and_releases_lock_on_network_error(self):
+        store(self.db, [self.cpi])
+        peer = self.enterContext(psycopg.connect(**self.connection, autocommit=True))
+        peer.execute("SET statement_timeout = '3s'")
+        fetch = Mock(return_value=json.dumps({"status": "REQUEST_SUCCEEDED", "Results": {
+            "series": [{"seriesID": "CUUR0000SA0", "data": [
+                {"period": "M01", "year": "2001", "value": "102.75"}]}]}}))
+
+        def attempt_replay():
+            return reconcile.reconcile(peer, fetch, self.cpi.code, self.cpi.day, date(2001, 2, 1))
+
+        def slow_collect(client, stop):
+            yield self.cpi
+            with self.assertRaisesRegex(RuntimeError, "active"):
+                attempt_replay()
+            self.assertEqual(incremental.update(peer, fetch, datetime.now(incremental.KST)), (0, 0))
+            fetch.assert_not_called()
+            raise OSError("interrupted synthetic response")
+
+        with (patch.object(full, "database", return_value=nullcontext(self.db)),
+              patch.object(full, "collect", side_effect=slow_collect),
+              patch("sys.argv", ["macro"]), self.assertRaisesRegex(OSError, "interrupted")):
+            full.main()
+        self.assertEqual(attempt_replay(), (0, 1))
+        self.assertEqual(self.one("SELECT actual_value FROM macro.economic_indicators"), Decimal("102.75"))
+        self.assertEqual(self.one("SELECT count(*) FROM macro.indicator_revisions"), 1)
 
     def test_omitted_keys_abort_and_release_lock(self):
         store(self.db, [self.cpi, replace(self.cpi, day=date(2001, 2, 1))])
