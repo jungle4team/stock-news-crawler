@@ -5,6 +5,7 @@ from datetime import datetime
 
 from lxml.html import fromstring
 
+from news.article_html import access_restricted, drop_excluded, visible_text
 
 SECTIONS = (16100, 12100, 11000, 12200, 14000, 13200)
 
@@ -27,12 +28,18 @@ def editions(site, dates):
                     break
 
 
+def remove_widgets(node):
+    """The HTML edition and the article page share these inline ads and captions."""
+    for child in node.xpath('.//div[@id or @class] | .//td[@class]'):
+        if (child.get("id") in {"view_ad01", "view_ad02"}
+                or {"gg_textshow", "view_ad02"}.intersection(child.classes)
+                or (child.tag == "td" and "caption" in child.classes)):
+            drop_excluded(child)
+
+
 def body_text(markup):
-    if not markup:
+    if not markup or access_restricted(markup.encode("utf-8")):
         return None
     doc = fromstring("<div>" + markup + "</div>")
-    for node in doc.xpath(".//script|.//style|.//iframe|.//noscript|.//form"):
-        node.drop_tree()
-    for br in doc.xpath(".//br|.//p"):
-        br.tail = "\n" + (br.tail or "")
-    return "\n".join(line.strip() for line in doc.text_content().splitlines() if line.strip())
+    remove_widgets(doc)
+    return visible_text(doc, separate_cells=True)

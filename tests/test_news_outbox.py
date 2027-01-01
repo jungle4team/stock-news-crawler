@@ -6,6 +6,47 @@ from tests.pipeline_case import PipelineCase
 
 
 class NewsOutboxTests(PipelineCase):
+    def test_retired_publisher_leaves_saved_articles_and_other_jobs_alone(self):
+        import crawler
+
+        direct.store_article(self.db, '부산일보', 'saved', 'title', self.now, 'original', 'IT')
+        self.db.execute("""
+            INSERT INTO news.publisher_queue(url,publisher,title,title_key,published_at,status)
+            VALUES ('retry','부산일보','a','a',now(),'request_error'),
+                   ('other','KBS','b','b',now(),'pending');
+            INSERT INTO news.history_runs(starts_at,ends_at)
+            VALUES (now()-interval '1 day',now()), (now()-interval '2 days',now());
+            INSERT INTO news.crawl_progress(run_id,publisher,kind,pattern,day)
+            VALUES (1,'부산일보','list','/section',current_date);
+            INSERT INTO news.history_queue(run_id,publisher,url,status,next_try)
+            VALUES (1,'부산일보','later','pending',now()+interval '1 day'),
+                   (1,'부산일보','saved','saved',NULL),
+                   (2,'부산일보','another','pending',now());
+        """)
+        with (
+            patch('sys.argv', ['crawler.py', '--drain']),
+            patch('crawler.database', self.connect),
+            patch.object(direct, 'process_outlet') as process,
+        ):
+            crawler.main()
+            process.assert_called_once_with(self.connect, 'KBS', drain=True, browser=True)
+        with (
+            patch.object(history.telemetry, 'checkpoint') as checkpoint,
+            patch.object(history, 'worker') as worker,
+            patch('news.history.time.sleep', side_effect=AssertionError('unexpected delay')),
+        ):
+            history.work(self.db, 1)
+            worker.assert_not_called()
+            checkpoint.assert_called_once_with(1, 1, 0, 0)
+        for table in ('publisher_queue', 'history_queue', 'crawl_progress'):
+            self.assertEqual(self.one(f"""SELECT count(*) FROM news.{table}
+                WHERE status='unsupported' AND next_try IS NULL"""), 1)
+        self.assertTrue(self.one('SELECT finished_at IS NOT NULL FROM news.history_runs WHERE id=1'))
+        self.assertEqual(self.one('SELECT status FROM news.history_queue WHERE run_id=2'), 'pending')
+        self.assertEqual(self.one('SELECT content FROM news.news_articles'), 'original')
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.snapshots'), 1)
+        self.assertEqual(self.one('SELECT count(*) FROM pipeline.outbox'), 1)
+
     def test_live_contract(self):
         self.insert_news('news_live')
         self.assert_sample('news_live')

@@ -1,7 +1,7 @@
 import argparse
 
 from news.database import database
-from news.bodies import FEEDS, backfill, retry_urls
+from news.bodies import FEEDS, RETIRED_PUBLISHERS, backfill, retry_urls
 from news.direct import collect_direct
 from news.watch import SINGLE_FEEDS, watch
 
@@ -25,13 +25,16 @@ def main():
         if not db.execute("SELECT pg_try_advisory_lock(hashtext('news.realtime.controller'))").fetchone()[0]:
             print("Publisher job already running")
             return
-        if args.watch:
-            watch(database, args.watch, browser=not args.no_browser)
-            return
-        if not db.execute("SELECT pg_try_advisory_lock(34278,2)").fetchone()[0]:
+        if not args.watch and not db.execute("SELECT pg_try_advisory_lock(34278,2)").fetchone()[0]:
             print("Publisher job already running")
             return
-        if args.retry_urls:
+        if not (args.bodies_only or args.retry_urls):
+            db.execute("""UPDATE news.publisher_queue SET status='unsupported',next_try=NULL
+                WHERE publisher=ANY(%s) AND article_id IS NULL AND next_try IS NOT NULL""",
+                       (RETIRED_PUBLISHERS,))
+        if args.watch:
+            watch(database, args.watch, browser=not args.no_browser)
+        elif args.retry_urls:
             retry_urls(db, args.publisher)
         elif args.bodies_only:
             backfill(db, retry=True, publisher=args.publisher)

@@ -1,6 +1,7 @@
 """Match news listings to the publishers' own news sitemaps and article pages."""
 import html
 from news import telemetry
+from news.article_html import access_restricted, drop_excluded, visible_text
 from email.utils import parsedate_to_datetime
 from news.sources import edaily
 from news.publication import listing, precision
@@ -16,7 +17,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from lxml import etree
@@ -29,6 +30,8 @@ from news.sources.archive import archive_entries
 WRITE_LOCK = threading.Lock()
 AGENT = "JAY-NewsCollector/1.0"
 KST = timezone(timedelta(hours=9))
+# Old, unfinished runs can still have queued work for these publishers.
+RETIRED_PUBLISHERS = ["부산일보"]
 FEEDS = {
     "에너지신문": ("www.energy-news.co.kr", "/sitemap.xml"),
     "연합인포맥스": ("news.einfomax.co.kr", "/sitemap.xml"),
@@ -36,7 +39,6 @@ FEEDS = {
     "스포츠서울": ("www.sportsseoul.com",),
     "경향신문": ("www.khan.co.kr",),
     "노컷뉴스": ("www.nocutnews.co.kr",),
-    "부산일보": ("www.busan.com",),
     "YTN": ("www.ytn.co.kr",),
     "연합뉴스TV": ("www.yonhapnewstv.co.kr",),
     "시대신문": ("www.sidae.com", "/sitemap/www/economy.xml", "/sitemap/www/industry.xml",
@@ -151,7 +153,7 @@ def news1_text(data):
                      and isinstance(part.get("content"), str) and part["content"].strip())
 
 
-# A page-wide extractor can select related stories instead of a short article.
+# A page-wide extractor can select related stories or skip text after photos and ads.
 # For these publishers a missing or ambiguous body must fail closed.
 SCOPED_BODIES = {
     "국민일보": '//*[@id="articleBody"]',
@@ -159,6 +161,21 @@ SCOPED_BODIES = {
     "매일경제": '//div[contains(concat(" ",normalize-space(@class)," ")," news_cnt_detail_wrap ")]',
     "전자신문": '//*[@id="articleBody"]',
     "조선비즈": '//section[contains(concat(" ",normalize-space(@class)," ")," article-body ")]',
+    "KBS": '//*[@id="cont_newstext" and not(ancestor::*[@id="mailHtmlContents"])]',
+    "뉴시스": '//div[contains(concat(" ",normalize-space(@class)," ")," viewer ")]//article',
+    "오마이뉴스": '//div[contains(concat(" ",normalize-space(@class)," ")," at_contents ")]',
+    "이데일리": '//div[contains(concat(" ",normalize-space(@class)," ")," news_body ")]',
+    "노컷뉴스": '//*[@id="pnlContent"]',
+    "한경비즈니스": '//*[@id="magazineView"]',
+    "한국경제TV": '//*[@id="divNewsContent"]',
+    "디지털데일리": '//div[contains(concat(" ",normalize-space(@class)," ")," article_content ")]',
+}
+# Only consider alternate layouts when the primary body is absent.
+ALTERNATE_BODIES = {
+    "KBS": '//div[@class="view_con_text" and not(ancestor::*[@id="mailHtmlContents"])]',
+    # A feature story has multiple paragraph blocks followed by a tip box.
+    "노컷뉴스": ('//*[@id="pnlWrap"]//div[@class="sec_b"]/div[@class="con_b"]'
+              '[div[@class="cb"] and div[@id="pnlJebo"]]'),
 }
 NON_BODY_CLASSES = {
     "국민일보": {"article_recommend", "origin_btn_wrap", "ad_wrap_content"},
@@ -166,51 +183,103 @@ NON_BODY_CLASSES = {
     "매일경제": {"ai-tabs", "is_blind", "content-loginDashboard"},
     "전자신문": {"ad_newsroom1234"},
     "조선비즈": {"arcad", "arcad-wrapper", "dfpAd"},
+    "KBS": {"artical-btm"},
+    "뉴시스": {"article_photo"},
+    "오마이뉴스": {"omn-photo"},
+    "노컷뉴스": {"news-image", "fr-img-caption", "btn_lang", "news-related_n", "v_infotxt"},
+    "한경비즈니스": {"util-audio-area", "figure-caption"},
+    "디지털데일리": {"view_img", "favorite_news", "wcms_banner"},
+}
+NON_BODY_IDS = {
+    "뉴시스": {"view_ad"},
+    "오마이뉴스": {"dvCenterAd"},
+    "노컷뉴스": {"divCommonRelated", "pnlJebo"},
+    "디지털데일리": {"side_recom_news_list"},
+}
+NON_BODY_PATHS = {
+    "노컷뉴스": './/div[@class="summary_l"]/div[ul//a]',
+    "한경비즈니스": './/figure[.//img and not(.//table)]',
 }
 
 ARTICLE_PATHS = {
     **SCOPED_BODIES,
-    "한경비즈니스": '//div[@class="article-body"]',
     "헤럴드경제": '//*[@id="articleText"]',
     "시사저널": '//div[@class="article-body"]',
     "연합뉴스": '//div[@class="story-news article"]',
     "머니투데이": '//*[@id="articleView"]',
     "동아일보": '//section[@class="news_view"]',
-    "뉴시스": '//div[@class="viewer"]//article',
     "한국경제": '//*[@id="articletxt"]',
     "중앙일보": '//*[@id="article_body"]',
-    "KBS": '//div[@class="view_con_text"]',
 }
+
+
+WOWTV_NOTICE = (
+    "한국경제신문의 투자 전문 유료 플랫폼 '한경 프리미엄9'에 실린 기사입니다. "
+    "한경 프리미엄9(www.hankyung.com/premium9)을 구독하시면 더 많은 주식 투자 기사를 찾아볼 수 있습니다."
+)
+
+
+def _is_premium9_link(link):
+    try:
+        url = urlsplit(link.get("href"))
+    except ValueError:
+        return False
+    return (url.scheme in ("", "http", "https") and url.hostname == "www.hankyung.com"
+            and url.path in ("/premium9", "/premium9/"))
+
+
+def _remove_wowtv_subscriptions(node):
+    # Only the standalone lead notice is safe to remove as a whole.
+    for lead in node.xpath('./*[1][self::div]'):
+        links = lead.xpath('.//a')
+        if (links and all(link.get("href") and _is_premium9_link(link) for link in links)
+                and all(item.tag in {"a", "strong", "span"} for item in lead.iterdescendants())
+                and " ".join(lead.text_content().split()) == WOWTV_NOTICE):
+            drop_excluded(lead)
+
+    # A subscription link can share its parent with article paragraphs and tables.
+    for link in node.xpath('.//a[@href]'):
+        if "".join(link.text_content().split()) in {"구독", "구독하기"} and _is_premium9_link(link):
+            # Keep the link's tail and a boundary between adjacent numbers.
+            link.tail = " " + (link.tail or "")
+            link.drop_tree()
+
+
+def _body_nodes(doc, path):
+    # An inert copy must neither qualify as a body nor make a visible one ambiguous.
+    return doc.xpath(f"({path})[not(ancestor-or-self::template or ancestor-or-self::*[@hidden])]")
 
 
 def article_element(data, publisher, *, doc=None):
     if doc is None:
         doc = fromstring(data.decode("utf-8", "replace"))
-    nodes = doc.xpath(ARTICLE_PATHS[publisher])
+    nodes = _body_nodes(doc, ARTICLE_PATHS[publisher])
+    if not nodes and publisher in ALTERNATE_BODIES:
+        nodes = _body_nodes(doc, ALTERNATE_BODIES[publisher])
     if len(nodes) != 1:
         return None
     node = nodes[0]
     if publisher in SCOPED_BODIES:
-        excluded = NON_BODY_CLASSES[publisher]
-        for item in node.xpath('.//*[@class]'):
-            if excluded.intersection(item.classes):
-                item.drop_tree()
-        for cell in node.xpath('.//td|.//th'):
-            cell.tail = " " + (cell.tail or "")
-        for row in node.xpath('.//tr'):
-            row.tail = "\n" + (row.tail or "")
-    for child in node.xpath(".//script|.//style|.//iframe|.//aside|.//button|.//nav|.//form|.//noscript|.//*[@hidden]"):
-        child.drop_tree()
-    for child in node.xpath(".//br|.//p|.//div|.//h2|.//h3"):
-        child.tail = "\n" + (child.tail or "")
-    text = node.text_content()
+        if publisher == "이데일리":
+            edaily.remove_widgets(node)
+        elif publisher == "한국경제TV":
+            _remove_wowtv_subscriptions(node)
+        if publisher in NON_BODY_PATHS:
+            for item in node.xpath(NON_BODY_PATHS[publisher]):
+                drop_excluded(item)
+        excluded = NON_BODY_CLASSES.get(publisher, set())
+        excluded_ids = NON_BODY_IDS.get(publisher, ())
+        for item in node.xpath('.//*[@class or @id]'):
+            if item.get("id") in excluded_ids or excluded.intersection(item.classes):
+                drop_excluded(item)
+    text = visible_text(node, separate_cells=publisher in SCOPED_BODIES)
     if publisher == "국민일보":
-        text = text.partition("GoodNews paper ⓒ")[0]
-    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
+        text = text.partition("GoodNews paper ⓒ")[0].rstrip()
+    return text
 
 
 def verified_text(data, summary, publisher=None):
-    if re.search(rb'"isAccessibleForFree"\s*:\s*"?false', data, re.I):
+    if access_restricted(data):
         return None
     if publisher in SCOPED_BODIES:
         return check_text(article_element(data, publisher), summary)
@@ -457,6 +526,8 @@ def collect(db, publisher, rows):
 
 
 def backfill(db, retry=False, publisher=None):
+    if publisher is not None and publisher not in FEEDS:
+        return
     selected = [publisher] if publisher else list(FEEDS)
     groups = defaultdict(list)
     if publisher is None:
@@ -479,6 +550,8 @@ def backfill(db, retry=False, publisher=None):
 
 def retry_urls(db, publisher):
     """Recheck known original links after updating a publisher extractor."""
+    if publisher is not None and publisher not in FEEDS:
+        return
     names = [publisher] if publisher else list(ARTICLE_PATHS)
     for name in names:
         rows = db.execute('''SELECT id, summary, content_url FROM news.news_articles

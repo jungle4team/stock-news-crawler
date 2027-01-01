@@ -17,7 +17,7 @@ from lxml.html import fromstring
 from psycopg.types.json import Jsonb
 
 from news.sources.archive import SECTIONS
-from news.bodies import FEEDS, KST, Publisher, feed_entries, matches_listing
+from news.bodies import FEEDS, KST, RETIRED_PUBLISHERS, Publisher, feed_entries, matches_listing
 from news.classification.categories import LEGACY_GROUP, category_for
 from news.database import database
 from news.publication import listing, precision
@@ -478,6 +478,12 @@ def worker(name, run, start, end):
 def work(db,run):
     start,end=db.execute("SELECT starts_at,ends_at FROM news.history_runs WHERE id=%s",(run,)).fetchone()
     print("History",run,start,end,flush=True)
+    # Retire old jobs before counting or scheduling, including delayed retries.
+    with db.transaction():
+        for table in ("crawl_progress", "history_queue"):
+            db.execute(f"""UPDATE news.{table} SET status='unsupported',next_try=NULL
+                WHERE run_id=%s AND publisher=ANY(%s) AND status='pending'""",
+                       (run, RETIRED_PUBLISHERS))
     saved, waiting, lists = db.execute("""
         SELECT count(*) FILTER(WHERE status='saved'),count(*) FILTER(WHERE status='pending'),
         (SELECT count(*) FROM news.crawl_progress WHERE run_id=%s AND status='pending')

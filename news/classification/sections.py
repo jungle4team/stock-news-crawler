@@ -7,7 +7,7 @@ from news.publication import precision
 from news.classification.categories import LEGACY_GROUP, category_for, path_label
 
 # These inputs are restricted to the requested desks in direct.listings.
-DEDICATED = {"디지털데일리", "스포츠서울", "경향신문", "노컷뉴스", "부산일보", "YTN", "연합뉴스TV",
+DEDICATED = {"디지털데일리", "스포츠서울", "경향신문", "노컷뉴스", "YTN", "연합뉴스TV",
              "헤럴드경제", "데일리안", "디지털타임스", "세계일보", "한국경제TV", "뉴스1", "뉴스웨이"}
 
 
