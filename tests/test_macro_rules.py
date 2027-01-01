@@ -55,6 +55,31 @@ class ObservationRulesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "month"):
             list(src.bls(json.dumps(payload).replace("M01", "Q01")))
 
+    def test_us_rate_is_carried_only_after_midnight_in_new_york(self):
+        raw = b"""<h4>2025</h4><table><tr><td>January 1</td><td>0</td>
+            <td>0</td><td>3-3.5</td></tr></table>"""
+        times = {("US_POLICY_RATE", date(2025, 1, 1)): None}
+        after = date(2025, 1, 30)
+        now = datetime(2025, 2, 1, 13, 59, tzinfo=job.KST)
+        self.assertEqual(job.prepare(Mock(return_value=raw), "US_POLICY_RATE", after, now, times), [])
+        next_day = now.replace(hour=14, minute=0)
+        row, = job.prepare(Mock(return_value=raw), "US_POLICY_RATE", after, next_day, times)
+        self.assertEqual((row[1], row[6]), (date(2025, 1, 31), date(2025, 1, 1)))
+
+    def test_bls_placeholder_before_verified_release_does_not_advance_marker(self):
+        payload = {"status": "REQUEST_SUCCEEDED", "Results": {"series": [
+            {"seriesID": "CUUR0000SA0", "data": [{"period": "M01", "year": "2027", "value": "-"}]}]}}
+        fetch = Mock(return_value=json.dumps(payload))
+        release = datetime.fromisoformat("2027-02-10T08:30:00-05:00")
+        times = {("US_CPI", self.day): release}
+        args = fetch, "US_CPI", date(2026, 12, 1)
+        self.assertEqual(job.prepare(*args, release.replace(minute=29), times), [])
+        row, = job.prepare(*args, release, times)
+        self.assertEqual((row[4], row[10], row[-1]), (None, "unavailable", None))
+        fetch.return_value = json.dumps(payload).replace('"-"', '"0"')
+        row, = job.prepare(*args, release, times)
+        self.assertEqual((row[4], row[10], row[-1]), (0, "observed", release))
+
     def test_release_calendar_uses_source_zone_and_dst(self):
         key = date(2027, 7, 1)
         local = datetime.fromisoformat("2027-08-18T15:30:00-04:00")

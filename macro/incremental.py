@@ -9,7 +9,7 @@ from news.database import database
 from . import sources as src
 from .http import fetcher
 from .releases import read_events
-from .rules import validate_point, validate_release
+from .rules import INDICATORS, validate_point, validate_release
 from .storage import COLUMNS, collection_lock, record
 from .publication import chip_time, find_time
 
@@ -103,13 +103,14 @@ def new_points(fetch, code, after, today, times):
 def prepare(fetch, code, after, now, times, *, last_effective=None):
     if now.utcoffset() is None:
         raise ValueError("Missing collection timezone")
-    now = now.astimezone(KST)
-    points = sorted(new_points(fetch, code, after, now.date(), times), key=lambda p: p.day)
+    # The scheduler runs on Seoul time. A US observation day may still be open.
+    today = now.astimezone(ZoneInfo(INDICATORS[code].timezone)).date()
+    points = sorted(new_points(fetch, code, after, today, times), key=lambda p: p.day)
     records = []
     seen = set()
     for p in points:
         validate_point(p)
-        if p.code != code or not after < p.day <= now.date() or p.day in seen:
+        if p.code != code or not after < p.day <= today or p.day in seen:
             raise ValueError(f"Invalid incremental observation: {code} {p.day}")
         if last_effective is not None and p.effective < last_effective:
             raise ValueError(f"{code} {p.day}: effective date moved backwards")
@@ -121,12 +122,14 @@ def prepare(fetch, code, after, now, times, *, last_effective=None):
             except Exception as exc:
                 LOG.warning("%s %s release metadata unavailable: %s", *key, exc)
                 times[key] = None
-        stamp = times.get(key) if p.value is not None else None
+        # Even a missing placeholder must not advance the marker before a
+        # verified release. Missing observations never get publication times.
+        stamp = times.get(key)
         if stamp is not None:
             validate_release(*key, stamp)
             if stamp > now:
                 break
-        records.append(record(p, stamp))
+        records.append(record(p, stamp if p.value is not None else None))
     return records
 
 
