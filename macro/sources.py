@@ -73,7 +73,10 @@ def fed_changes(raw):
 
 def policy(code, name, url, changes, start, stop):
     # Produce daily levels from effective dates, including the pre-window rate.
-    changes = sorted(changes)
+    changes = sorted(changes, key=lambda change: change[0])
+    for previous, current in zip(changes, changes[1:]):
+        if previous[0] == current[0]:
+            raise ValueError(f"{code}: duplicate effective date {current[0]}")
     if not changes or changes[0][0] > start:
         raise ValueError(f"{code}: no starting rate")
     i = 0
@@ -143,6 +146,8 @@ def bls(raw):
         for item in series["data"]:
             if item["period"] == "M13":  # Annual average, not December.
                 continue
+            if not re.fullmatch(r"M(0[1-9]|1[0-2])", item["period"]):
+                raise ValueError(f"{code}: invalid BLS month")
             day = date(int(item["year"]), int(item["period"][1:]), 1)
             value = None if item["value"] == "-" else Decimal(item["value"])
             yield Point(code, day, value, unit, "BLS " + sid, BLS + sid, frequency="M")
@@ -162,7 +167,7 @@ def chip_row(text, month):
     if not found:
         return None
     amounts = found[1].split()
-    if len(amounts) != 14 or not all(re.fullmatch(r"\d{1,3}(?:,\d{3})+", n) for n in amounts):
+    if len(amounts) != 14 or not all(re.fullmatch(r"\d{1,3}(?:,\d{3})*", n) for n in amounts):
         raise ValueError(f"unexpected semiconductor row for {month}: {amounts}")
     monthly = amounts[1:-1] if annual else amounts[1:]
     return [Decimal(n.replace(",", "")) for n in monthly]
@@ -182,10 +187,11 @@ def chip_report(raw, month, published, url):
     raise ValueError(f"No monthly semiconductor export table in {url}")
 
 
-def export_reports(fetch, first, last, *, recent=False):
+def export_reports(fetch, first, last, *, recent=False, latest=False):
     """Find dated monthly bulletins, excluding the similarly named ICT reports."""
     reports = {}
     for keyword in ("수출입 동향", "수출입동향"):
+        oldest = None
         for page in range(1, 6):
             size = 10 if recent else 100
             url = (f"{MOT}?searchCondition=1&searchKeyword={keyword}"
@@ -209,10 +215,15 @@ def export_reports(fetch, first, last, *, recent=False):
                 published = date.fromisoformat(pub[0])
                 month = month_shift(published, -1)
                 if month.month == int(match[1]):
-                    reports.setdefault(month, (published, urljoin(MOT, link.get("href").split("?")[0])))
-            cutoff = first if recent else month_shift(first, 11)
-            if len(rows) < size or (reports and min(reports) <= cutoff):
+                    oldest = month if oldest is None else min(month, oldest)
+                    if month not in reports or published > reports[month][0]:
+                        reports[month] = (published, urljoin(MOT, link.get("href").split("?")[0]))
+            cutoff = first if recent or latest else month_shift(first, 11)
+            if len(rows) < size or (oldest is not None and oldest <= cutoff):
                 break
+        # The other spelling may find a newer report covering the same month.
+        if latest:
+            continue
         if last in reports and (recent or all(date(y, 11, 1) in reports
                                                for y in range(first.year+1, last.year+1))):
             break
@@ -229,17 +240,21 @@ def export_pdf(fetch, url):
     return fetch(pdf_url), pdf_url
 
 
-def exports(fetch, first, last):
+def exports(fetch, first, last, *, latest=False):
     # One November release covers the preceding December through November.
     # Prefer a later report where the statistical annexes overlap.
-    reports = export_reports(fetch, first, last)
+    reports = export_reports(fetch, first, last, latest=latest)
     result = {}
     while last >= first:
         options = [d for d in reports if last <= d <= month_shift(last, 12)]
         if not options:
             raise ValueError(f"No official export report covering {last}")
-        month = next((d for d in options if d.month == 11), min(options))
-        published, url = reports[month]
+        # A targeted recheck needs the newest overlapping annex, including
+        # revisions published after the requested reference period.
+        month = max(options) if latest else next((d for d in options if d.month == 11), min(options))
+        # An annual table may only cover Jan-Dec, excluding the previous Dec.
+        # Do not pick that same report again when the cursor has not advanced.
+        published, url = reports.pop(month)
         raw, pdf_url = export_pdf(fetch, url)
         points = chip_report(raw, month, published, pdf_url)
         for point in points:

@@ -1,7 +1,6 @@
 """One-shot import of ten years of public economic data into the local stock DB."""
 import argparse
 from datetime import date, datetime, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
@@ -9,7 +8,8 @@ import requests
 from news.database import database
 from . import sources as src
 from .http import fetcher
-from .releases import apply_releases
+from .rules import validate_point
+from .storage import collection_lock, store
 
 
 def ten_years_before(stop):
@@ -44,10 +44,7 @@ def validate(rows, stop):
     start = ten_years_before(stop)
     dates = {}
     for p in rows:
-        if p.value is not None and not p.value.is_finite():
-            raise ValueError(f"non-finite data: {p}")
-        if p.value is None and p.source not in {"BLS " + s for s in src.SERIES}:
-            raise ValueError(f"missing value: {p}")
+        validate_point(p)
         seen = dates.setdefault(p.code, set())
         if p.day in seen:
             raise ValueError(f"duplicate {p.code} {p.day}")
@@ -67,55 +64,19 @@ def validate(rows, stop):
             raise ValueError(f"unexpected coverage gap: {code}")
 
 
-def store(db, rows):
-    with db.transaction():
-        db.execute("SELECT pg_advisory_xact_lock(34278,4)")
-        db.execute(Path(__file__).with_name("schema.sql").read_text())
-        db.execute("""CREATE TEMP TABLE stage_indicators
-            (LIKE macro.economic_indicators INCLUDING DEFAULTS INCLUDING INDEXES)
-            ON COMMIT DROP""")
-        with db.cursor() as cur, cur.copy("""COPY stage_indicators
-                (indicator_code,reference_date,frequency,unit,actual_value,upper_value,
-                 effective_from,source,source_url,report_date,status) FROM STDIN""") as copy:
-            for p in rows:
-                copy.write_row((p.code,p.day,p.frequency,p.unit,p.value,p.upper,p.effective,
-                                p.source,p.url,p.report,p.status))
-        db.execute("""DELETE FROM stage_indicators s USING macro.economic_indicators old
-            WHERE (s.indicator_code,s.reference_date) = (old.indicator_code,old.reference_date)
-              AND (to_jsonb(s)-'collected_at'-'released_at')
-                = (to_jsonb(old)-'collected_at'-'released_at')""")
-        revised = db.execute("""INSERT INTO macro.indicator_revisions
-                (indicator_code,reference_date,prior_row)
-            SELECT old.indicator_code,old.reference_date,to_jsonb(old)
-            FROM macro.economic_indicators old
-            JOIN stage_indicators USING(indicator_code,reference_date)""").rowcount
-        writes = db.execute("""INSERT INTO macro.economic_indicators AS old
-            SELECT * FROM stage_indicators
-            ON CONFLICT (indicator_code,reference_date) DO UPDATE SET
-                frequency=excluded.frequency, unit=excluded.unit,
-                actual_value=excluded.actual_value, upper_value=excluded.upper_value,
-                effective_from=excluded.effective_from, source=excluded.source,
-                source_url=excluded.source_url, report_date=excluded.report_date,
-                status=excluded.status, collected_at=excluded.collected_at,
-                released_at=CASE WHEN excluded.status <> 'unavailable'
-                    AND old.effective_from IS NOT DISTINCT FROM excluded.effective_from
-                    THEN old.released_at END""").rowcount
-        # A caller may group multiple imports in the same outer transaction.
-        db.execute("DROP TABLE pg_temp.stage_indicators")
-        apply_releases(db)
-        return writes - revised, revised
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--as-of", type=date.fromisoformat,
                         default=datetime.now(ZoneInfo("Asia/Seoul")).date(),
                         help="exclusive day cutoff (KST), uses previous 120 calendar months")
     stop = parser.parse_args().as_of
-    with requests.Session() as session:
-        rows = list(collect(fetcher(session), stop))
-    validate(rows, stop)
-    with database() as db:
+    # A later replay must not commit while an older ten-year download is in flight.
+    with database() as db, collection_lock(db) as acquired:
+        if not acquired:
+            raise RuntimeError("Another macro import is active")
+        with requests.Session() as session:
+            rows = list(collect(fetcher(session), stop))
+        validate(rows, stop)
         added, updated = store(db, rows)
     print(f"Checked {len(rows)} rows. Inserted {added}, revised {updated}.")
     for code in sorted({p.code for p in rows}):
